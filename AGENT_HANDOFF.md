@@ -1,11 +1,58 @@
 # Agent Handoff
 
-Last updated: 2026-09-19
+Last updated: 2026-11-26 (v4 Bounded-Profile & Fast-Run Architecture)
 
 For proposals that have been analyzed but not shipped, see `WISHLIST.md`.
 For ideas parked pending trace evidence, see `ideas.md`.
 
-## Latest Change (2026-09-19) — Yahoo 1-call-per-stock + required-interval fetch; report trimmed to 2 sections; new "Pullback Re-Entry Setups"
+## Latest Change (2026-11-26) — Bounded-Profile Architecture (350 stocks, 1 file/stock, 30-day demand, 3-hour runtime fix)
+
+Owner ask: eliminate the ~3-hour load time, build a daily volume-only profile for 350 stocks with bounded disk usage (1 file per stock + compact dated summaries + auto-archive/purge), digest/trash historical per-day traces, and focus on 30-day forward demand.
+
+1. **Speed & concurrency fixes (3h → seconds/minutes):**
+   - `middleware/picks.py`: added `_GEN_LOCK` single-flight lock + 10-minute pre-16:00 reuse cooldown so overlapping `/api/picks` loads never stack duplicate scans.
+   - `backend/catchup.py`: capped startup backfill via `STOCKYA_CATCHUP_MAX_DAYS=1` (today only, stopping 30-day startup backfill storms) and wrapped bhavcopy catchup in `bhavcopy_fetch.offline_session`.
+   - `backend/bhavcopy_fetch.py`: vectorized `pivot_and_merge` and `_emit_mto` (dropped `iterrows()`), and short-circuited `pivot_and_merge` when 0 new raw files were downloaded.
+   - `backend/universe.py`: added `STOCKYA_UNIVERSE_LIMIT=350` (top 350 from `config/universe_custom.txt`; `0` = unlimited).
+   - `middleware/main.py`: added bounded `RotatingFileHandler` (`data/logs/middleware.log`, 5 MB × 2 backups).
+   - `backend/run_logger.py`: writes one daily refresh log (`data/logs/run_<YYYY-MM-DD>.log`, overwritten on refresh, pruned after 14d) with 7-step completed/remaining progress and per-50-stock scan updates (wired in `middleware/picks.py`, `backend/catchup.py`, `backend/orchestrator.py`).
+2. **Per-stock rolling volume profile (`backend/stock_profile.py` → `data/profiles/<SYMBOL>.jsonl`):**
+   - One file per stock (~350 files total, flat forever), capped at `STOCKYA_PROFILE_KEEP_DAYS=90` trading days (~12 MB total).
+   - Computes multi-day 30-day demand signals (`accum_streak`, `accum_days_15`, `score_trend_5d`, `demand_30d_score` 0–100) from each stock's own rolling history.
+   - Legacy per-day-per-ticker `data/traces/run_<date>_<ticker>.jsonl` files are now OFF by default (`STOCKYA_LEGACY_PER_DAY_TRACES=0`).
+   - CLI `python -m backend.stock_profile migrate-legacy --trash` digests valid historical `run_*.jsonl` files into `data/profiles/`, skips truncated traces (e.g. `[U]`-only), and deletes the old files.
+3. **Date summary + strict archive/purge (`backend/run_summary.py`, `backend/data_archive.py`, `backend/stages/outcome.py`):**
+   - `summary_<date>.md` now includes the **30-day high-demand accumulation watch** (top 10 from the 350 rolling profiles).
+   - `data_archive.py` enforces bounded retention across all categories (erases `bhavcopy_raw`, prunes `legacy_traces` > 7d, archives `summaries` > 30d & purges > 120d, archives `picks` > 60d & purges > 180d, prunes `MTO_*.DAT` > 45d) and runs at Phase 8 of every `orchestrator.run_universe()`.
+   - `stages/outcome.py`: `HORIZONS_DAYS = [30, 90, 180]` to measure 30-day forward demand alongside 90d/180d.
+
+## Previous Change (2026-10-15) — Explicit "NOT ANALYZED" roll-up log + owner-populated ~450-name universe
+
+Owner asks: *"try one time; if the error is not found, log it and continue, and write in the log which stocks are not analyzed — how many, what kind of error, summarized,"* and *"always accurate, no emphasis on speed."* Full detail in `CHANGELOG.md → 2026-10-15`.
+
+1. **Universe populated (`config/universe_custom.txt`, ~450 NSE names).** Now overrides the in-code `NIFTY_300` fallback as the live `VOLUME_UNIVERSE` (450 parsed, 0 duplicates, 0 dead/renamed stripped).
+2. **Per-run `NOT ANALYZED` roll-up (`backend/orchestrator.py`).** Right after the Phase 1 data-health line, `run_universe` logs every ticker that failed `[I]` Ingest grouped by reason bucket (`missing_source`, `short_history`, `network`, `empty`, `no_price`, `no_bars_asof`, `crashed`, `other`) with counts and symbol lists (or `NOT ANALYZED: none`). Pure logging — touches nothing in selection/scoring/ranking.
+3. **Accuracy over speed retained.** Dead/delisted names already fail once without retrying (negative cache on Yahoo; single miss on bhavcopy). Retries and Phase 1.5 re-sweep remain ON for transient errors on valid stocks; `DATA_SOURCE=bhavcopy` is preferred for full coverage.
+
+## Previous Change (2026-10-08 / 2026-10-09) — Owner-supplied universe + Yahoo persistent delisted negative cache
+
+Full detail in `CHANGELOG.md → 2026-10-08`.
+
+1. **`VOLUME_UNIVERSE` priority order (`backend/universe.py`).** (1) `config/universe_custom.txt` (override via `STOCKYA_VOLUME_UNIVERSE_FILE`), (2) cleaned in-code `NIFTY_300` fallback if file is absent/empty. All curated and file-loaded lists pass through `_clean` + `_DEAD_OR_RENAMED` to strip dead/renamed/wrong-form tickers (`AMARAJABAT`, `L&TFH`, `GET&D`, `CENTURYTEX`, `IBREALEST`, `IIFCL`, `IIFLWAM`, `IBULHSGFIN`, `ISEC`, `CITYUNIONBK`, `UJJIVAN`, `KOTAK`, `RIL`, `PVR`, `LTIM`, `MAHINDCIE`, `COMPUTERAGE`). `config/nifty_total_market.csv` is no longer read for `VOLUME_UNIVERSE`.
+2. **Yahoo persistent delisted negative cache (`backend/yf_session.py`).** `_YFDelistWatcher` captures yfinance's per-thread `"delisted"` log marker and raises `_Delisted` (no retry, no backoff — unlike transient 429 empties). Blacklisted symbols persist in `data/yf_cache/_delisted.json` and short-circuit immediately across windows and runs. Reversible via `STOCKYA_YF_SKIP_DELISTED=0`; TTL via `STOCKYA_YF_DELISTED_TTL_DAYS` (default 30).
+
+## Previous Change (2026-10-02) — Turn-key NSE Bhavcopy adapter + Archive Policy + Section 2 Tiled Dashboard + Simple UI Mode
+
+1. **Turn-key offline NSE bhavcopy (`backend/bhavcopy_fetch.py`, wired in `middleware/picks.py`).** `DATA_SOURCE=bhavcopy` is now the recommended default. Each run wraps `run_universe()` in `offline_session(today)`: downloads only missing daily `sec_bhavdata_full_<ddmmyyyy>.csv` files into temp `data/bhavcopy_raw/`, pivots EQ-series rows for `VOLUME_UNIVERSE` into per-symbol rolling CSVs (`data/ohlcv/`) + delivery side-cars + daily `MTO_*.DAT` files (`STOCKYA_BHAVCOPY_EMIT_MTO=1`), optionally fetches NSE bulk/block deals (`STOCKYA_BHAVCOPY_FETCH_DEALS=1`), and **always erases** the bulky raw dumps afterwards (`STOCKYA_BHAVCOPY_WIPE=1` also erases per-symbol CSVs). Zero per-ticker Yahoo calls = zero 429s. Self-test: `python -m backend.bhavcopy_fetch selftest`. Reversible: `STOCKYA_BHAVCOPY_AUTO=0`.
+2. **Central data archive & retention policy (`backend/data_archive.py`).** Single policy table for every downloaded/generated data category (`ephemeral`, `overwrite`, `rolling_days`, `rolling_rows`, `archive_days`, `external`), enforced at the end of every offline run. Inspect via `python -m backend.data_archive describe`.
+3. **Section 2 Tiled Monitoring Dashboard (`backend/section2_dashboard.py`, `frontend/src/components/Section2Dashboard.tsx`).** Replaces the single pullback table on `/` with a tiled leaderboard grid over the open 45–60d recent-picks cohort (Top 5 by relative volume over 15/30/45/60 sessions, Top 5 by delivery %, accumulation/repeat-recommendation tiles, and qualified past-learning signals). Falls back to `PullbackSetupsTable` for older payloads. Monitoring-only; disabled with `STOCKYA_PULLBACK_SETUPS=0`.
+4. **Simple UI Mode (`frontend/src/App.tsx`, `PicksPage.tsx`).** App routing trimmed to `/` (Section 1: Top Picks + Section 2: Tiled Dashboard) and `/stock/:symbol` drill-down; other routes (`PositionsPage`, `PriceTrendPage`, `BacktestPage`, `DataHealthPage`) are commented out on disk and reversible.
+
+## Previous Change (2026-09-26) — Yahoo Phase 1.5 Dropped-Stock Re-Sweep
+
+- **`orchestrator._resweep_dropped_fetches` (`backend/orchestrator.py`, `backend/yahoo.py`).** When `DATA_SOURCE=yahoo` drops symbols at `[I] Ingest` due to 429 rate-limiting, Phase 1.5 cools down (`STOCKYA_YF_RESWEEP_COOLDOWN=30s`) and re-fetches ONLY dropped symbols single-threaded with wider spacing (`STOCKYA_YF_RESWEEP_MIN_INTERVAL=4.0s`) for up to `STOCKYA_YF_RESWEEP_MAX_PASSES=2` passes, stopping early if a pass recovers 0. Disable with `STOCKYA_YF_RESWEEP=0`.
+
+## Previous Change (2026-09-19) — Yahoo 1-call-per-stock + required-interval fetch; report trimmed to 2 sections; new "Pullback Re-Entry Setups"
 
 Owner ask: fix live-Yahoo 429 throttling (most stocks weren't analysed), and show
 only two sections. Offline-verified: full backend unittest package **307/307**;
@@ -152,7 +199,7 @@ full backend unittest package **115/115**, `scripts/test_pre_breakout_accuracy.p
 | `DEFAULT_TOP_N` | `orchestrator.py` | `5` | Max picks shown (was 3) |
 | `EXCLUDE_MISSED_ENTRY` | `stages/rank.py` | `True` | Drop Stage-4/distribution from top-N |
 | `EXCLUDE_DAY0_EXIT_WATCH` | `stages/rank.py` | `True` | Drop would-immediately-exit setups |
-| `EXCLUDE_LATE_ENTRY` | `stages/rank.py` | `False` | Opt-in: also drop "late" (price already run) |
+| `EXCLUDE_LATE_ENTRY` | `stages/rank.py` | `True` | Drop "late" (price already run / distribution-into-strength / Stage-3-top); flipped `False → True` 2026-09-02 |
 | `MAX_PICK_ATR_PCT` | `stages/rank.py` | `3.0` | Final pick volatility ceiling; broader CS analysis remains 5.5% |
 | `REQUIRE_ACCUMULATION_EVIDENCE` | `stages/rank.py` | `True` | Require direct AC or durable-slow flow before selection |
 | `LEAD_FALLBACK_ENABLED` | `stages/rank.py` | `True` | Guarantee 1 watch-grade pre-breakout lead on zero-pick days (τ relaxed; ATR + accumulation + coherence kept). `False` = honest zero |

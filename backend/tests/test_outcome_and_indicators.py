@@ -77,14 +77,14 @@ class OutcomeTrackerTest(unittest.TestCase):
 
         # declined pick contributes nothing.
         self.assertFalse(any(x["symbol"] == "CCC.NS" for x in rows))
-        # AAA fires at its own 30 (pick_target) and standard 90; BBB at 90
-        # (standard+pick_target). 180 not yet due for either.
-        self.assertEqual(r1["appended"], 3)
-        self.assertEqual(sorted(x["horizon_days"] for x in rows), [30, 90, 90])
+        # AAA fires at 30 (standard+pick_target) and standard 90; BBB fires at
+        # standard 30 and 90 (standard+pick_target). 180 not yet due for either.
+        self.assertEqual(r1["appended"], 4)
+        self.assertEqual(sorted(x["horizon_days"] for x in rows), [30, 30, 90, 90])
         self.assertFalse(any(x["horizon_days"] == 180 for x in rows))
 
         by = {(x["symbol"], x["horizon_days"]): x for x in rows}
-        self.assertEqual(by[("AAA.NS", 30)]["horizon_kind"], "pick_target")
+        self.assertEqual(by[("AAA.NS", 30)]["horizon_kind"], "standard+pick_target")
         self.assertEqual(by[("BBB.NS", 90)]["horizon_kind"], "standard+pick_target")
 
         # AS-OF pricing: exit_price is the close at the TARGET date, not today.
@@ -96,11 +96,11 @@ class OutcomeTrackerTest(unittest.TestCase):
         self.assertEqual(aaa30["snapshot_date"], today.isoformat())
         self.assertEqual(aaa30["snapshot_lag_days"], (today - target).days)
 
-        # Idempotent: a second run appends nothing, skips all three.
+        # Idempotent: a second run appends nothing, skips all four.
         r2 = O.run_outcome_tracker(price, today=today)
         self.assertEqual(r2["appended"], 0)
-        self.assertEqual(r2["skipped_already_logged"], 3)
-        self.assertEqual(len(self._rows()), 3)
+        self.assertEqual(r2["skipped_already_logged"], 4)
+        self.assertEqual(len(self._rows()), 4)
 
     def test_not_due_defers(self):
         price = lambda sym, as_of: 100.0

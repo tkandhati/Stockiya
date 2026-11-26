@@ -3,13 +3,15 @@
 *How to read the app, pick well, enter, hold, and exit — mapped to the exact fields and badges you see on screen.*
 
 > Every tip below points at a real field name (in `code font`) so you can verify it against what the app shows. Tunable "fix-points" (the constants that set each threshold) are noted where they matter.
+>
+> **Simple / Two-Section UI mode (2026-10-02):** The web app currently renders two focused sections on `/` — **(1) Top picks (by volume)** and **(2) Recent-picks tiled monitoring dashboard** (top 5 by relative volume over 15/30/45/60 sessions, top 5 by delivery %, accumulation/repeat tiles, and pullback re-entry setups over the last 45–60 days of open picks) — plus the `/stock/:symbol` drill-down. Other views referenced below (My Positions, Coiled Accumulators, Closest-to-Firing, Price Trend, Backtest, Data Health) remain on disk and can be re-enabled in `frontend/src/App.tsx` and `PicksPage.tsx`.
 
 ---
 
 ## 30-second version
 
-- **Buy only** picks tagged `selection_tier = confirmed`, with a healthy `entry_stage`, `level` ≥ `building`, and most `bonuses_fired`.
-- **Avoid** anything showing `distribution`, `AT_PIVOT_NO_DEMAND`, `LATE_CHASE`, `FAILED_BREAKOUT_RETEST`, or `selection_tier = lead_watch` (that last one is a *watchlist*, not a buy).
+- **Buy only** picks with sequential `buy_readiness.verdict = buy` (all 4 layers green: Data Integrity → Structure → Money Flow → Entry Trigger) and `selection_tier = confirmed`, with a healthy `entry_stage`, `level` ≥ `building`, and most `bonuses_fired`.
+- **Avoid** anything showing `buy_readiness.verdict = avoid`, `distribution`, `AT_PIVOT_NO_DEMAND`, `LATE_CHASE`, `FAILED_BREAKOUT_RETEST`, or `selection_tier = lead_watch` (that last one is a *watchlist*, not a buy).
 - **Enter** on the trigger — `BREAKOUT_CONFIRMED_TODAY` — near the pivot, not once it's extended. Size off the plan the app hands you (`entry / stop / t1 / t2`, 1% account risk).
 - **Hold** while the gauge is green (`HEALTHY`/`STRONG`) and the trajectory is `stable`/`strong`. Don't flinch at an overdue T1 or a single jittery flip.
 - **Exit** on `exit_stop`, the profit rungs (`exit_t1`/`exit_t2`), day-180 (`exit_final`), or a *confirmed* multi-day distribution — but **verify a lone `exit_distribution` flip** before acting.

@@ -546,10 +546,21 @@ def run_universe(
             ),
         }
 
+    # ---- Clear step-by-step progress tracker (writes to data/logs/run_<date>.log) ----
+    from .run_logger import RunProgress
+    _src_label = "demo" if demo_mode else os.environ.get("DATA_SOURCE", "bhavcopy")
+    prog = RunProgress(
+        total_steps=7,
+        today_iso=today_iso,
+        header_info=f"source={_src_label}, universe={len(VOLUME_UNIVERSE)}, workers={max_workers}",
+    )
+
     # ---- Phase 0: Market regime gate ----
+    prog.start(1, "Market regime check", "^CNX100 vs 50d MA")
     log.info("  [Phase 0/4] Market regime gate ...")
     regime = check_regime()
     log.info("  [Phase 0/4] %s", regime.summary)
+    prog.done(regime.summary)
     # Regime OFF is a WARNING, not a halt (owner ask, 2026-08-31: "Regime halted
     # to be removed — pick the stocks it can, warning only, function normally").
     # The full pipeline runs and Phase 2 selects as usual; the regime dict is
@@ -571,9 +582,12 @@ def run_universe(
             )
 
     # ---- Phase 1: per-ticker pipeline (parallel) ----
+    prog.start(2, "Scan universe (volume-only stages)", f"{len(VOLUME_UNIVERSE)} tickers, {max_workers} workers")
     log.info("  [Phase 1/4] Running per-ticker chain over %d tickers (%d workers) ...",
              len(VOLUME_UNIVERSE), max_workers)
     results: list[PipelineResult] = []
+    _total_syms = len(VOLUME_UNIVERSE)
+    _done_syms = 0
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {
             pool.submit(run_pipeline, sym, PER_TICKER_CHAIN, today_iso): sym
@@ -584,6 +598,9 @@ def run_universe(
                 results.append(fut.result())
             except Exception:
                 log.exception("pipeline crashed for %s", futures[fut])
+            _done_syms += 1
+            if _done_syms % 50 == 0 or _done_syms == _total_syms:
+                prog.progress(_done_syms, _total_syms, "stocks")
 
     # ---- Phase 1.5: dropped-stock re-sweep (live Yahoo only) ----
     # Recover symbols dropped at [I] Ingest because Yahoo rate-limited the first
@@ -591,6 +608,7 @@ def run_universe(
     # (bhavcopy/demo) never 429, so this is scoped to the live Yahoo path.
     if not demo_mode and os.environ.get("DATA_SOURCE", "bhavcopy").lower() == "yahoo":
         results = _resweep_dropped_fetches(results, today_iso)
+    prog.done(f"{len(results)}/{_total_syms} tickers processed")
 
     # ---- Data-availability diagnostic ----
     # If >=90% of tickers failed at [I] Ingest, the composite score is
@@ -739,6 +757,7 @@ def run_universe(
     _log_gate_breakdown(results)
 
     # ---- Phase 2: rank + select ----
+    prog.start(3, "Rank survivors & select top picks", f"{len(survivors)} passed S>={COMPOSITE_TAU:.2f}")
     lead_fallback_fired = False
     if regime_halted:
         # STOCKYA_REGIME_HALT=1 only: opt-in strict mode -> never issue a BUY
@@ -780,7 +799,10 @@ def run_universe(
         log.info("  [Phase 2/4] No survivors — 0 picks today.")
         log.info("             (Run: python -m backend.trace_audit  for the near-miss list.)")
 
+    prog.done(f"{len(selected)} selected")
+
     # ---- Phase 3: build pick payloads for selected ----
+    prog.start(4, "Build pick payloads, sizing & Section 2 dashboard", f"{len(selected)} pick(s)")
     log.info("  [Phase 3/4] Building pick payloads + position sizing ...")
     pick_payloads: list[dict] = []
     for res in selected:
@@ -1203,6 +1225,7 @@ def run_universe(
         path.name, len(visible_picks), len(suppressed_picks),
     )
     log.info("=" * 76)
+    prog.done(f"wrote {path.name} ({len(visible_picks)} visible)")
 
     # ---- Phase 5: portfolio ledger ----
     # Feed record_picks the FULL reconciled list, not just the visible
@@ -1243,10 +1266,27 @@ def run_universe(
     except Exception:
         log.exception("daily_diagnostic write failed (non-fatal)")
 
-    # ---- Phase 7: per-day selection summary (very-high-level, ~1-2 KB) ----
-    # A human-readable story of how the universe narrowed to the picks. Purely
-    # additive and READ-ONLY: does not touch selection, scoring, or the picks
-    # JSON. Non-fatal — a summary failure must never break a run.
+    # ---- Phase 6.5: per-stock rolling volume profiles (1 file per ticker, 90d cap) ----
+    # Replaces the per-day-per-ticker trace explosion with one compact rolling
+    # profile per stock under data/profiles/<SYMBOL>.jsonl and computes the
+    # multi-day 30-day forward-demand watch rankings. Non-fatal.
+    prog.start(5, "Update per-stock rolling volume profiles", f"up to {len(results)} profiles (90d cap)")
+    top_demand_rows: list[dict] = []
+    try:
+        from .stock_profile import update_profiles_from_run
+        top_demand_rows = update_profiles_from_run(
+            today_iso=today_iso,
+            results=results,
+            pick_payloads=pick_payloads,
+        )
+    except Exception:
+        log.exception("stock_profile update failed (non-fatal)")
+    prog.done(f"{len(top_demand_rows)} profiles updated")
+
+    # ---- Phase 7: per-day selection summary (very-high-level, ~1-3 KB) ----
+    # A human-readable story of how the universe narrowed to the picks + top
+    # 30-day high-demand accumulation profiles. Purely additive and READ-ONLY.
+    prog.start(6, "Write daily summary", f"data/summaries/summary_{today_iso}.md")
     try:
         from .run_summary import summarize_live
         summary_path = summarize_live(
@@ -1260,10 +1300,24 @@ def run_universe(
             tau=COMPOSITE_TAU,
             closest=closest_to_firing,
             data_health=data_health,
+            top_demand_30d=top_demand_rows[:10],
         )
         log.info("  [Phase 7] Wrote selection summary %s", summary_path.name)
     except Exception:
         log.exception("run_summary write failed (non-fatal)")
+    prog.done("summary written")
+
+    # ---- Phase 8: bounded-disk retention sweep ----
+    # Keeps summaries, picks, legacy traces, and delivery files bounded even on
+    # non-bhavcopy runs (idempotent & cheap).
+    prog.start(7, "Archive & disk cleanup", "enforcing retention policies")
+    try:
+        from . import data_archive
+        data_archive.apply(today_iso)
+    except Exception:
+        log.exception("data_archive.apply failed (non-fatal)")
+    prog.done("retention policies applied")
+    prog.finish(f"{len(visible_picks)} pick(s) surfaced")
 
     return response
 

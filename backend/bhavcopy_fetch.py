@@ -271,16 +271,17 @@ def _emit_mto(d: _date, sub: pd.DataFrame) -> None:
         root = delivery_dir()
         root.mkdir(parents=True, exist_ok=True)
         out = root / f"MTO_{d.strftime('%d%m%Y')}.DAT"
-        lines: list[str] = []
-        serial = 1
-        for _, r in sub.iterrows():
-            traded = pd.to_numeric(r.get("TTL_TRD_QNTY"), errors="coerce")
-            dq = pd.to_numeric(r.get("DELIV_QTY"), errors="coerce")
-            dp = pd.to_numeric(r.get("DELIV_PER"), errors="coerce")
-            if pd.isna(traded) or pd.isna(dq) or pd.isna(dp):
-                continue
-            lines.append(f"20,{serial},{r['SYMBOL']},EQ,{int(traded)},{int(dq)},{dp}")
-            serial += 1
+        traded_s = pd.to_numeric(sub.get("TTL_TRD_QNTY"), errors="coerce")
+        dq_s = pd.to_numeric(sub.get("DELIV_QTY"), errors="coerce")
+        dp_s = pd.to_numeric(sub.get("DELIV_PER"), errors="coerce")
+        valid = traded_s.notna() & dq_s.notna() & dp_s.notna()
+        lines = [
+            f"20,{serial},{sym},EQ,{int(tr)},{int(dq)},{dp}"
+            for serial, (sym, tr, dq, dp) in enumerate(
+                zip(sub.loc[valid, "SYMBOL"], traded_s[valid], dq_s[valid], dp_s[valid]),
+                start=1,
+            )
+        ]
         if lines:
             out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except Exception:  # noqa: BLE001 — delivery is advisory; never break the pivot
@@ -371,18 +372,29 @@ def pivot_and_merge(symbols: list[str], window_start: _date, today: _date) -> di
         df["SYMBOL"] = df["SYMBOL"].astype(str).str.strip().str.upper()
         df["SERIES"] = df["SERIES"].astype(str).str.strip()
         sub = df[(df["SERIES"] == "EQ") & (df["SYMBOL"].isin(keys))]
+        if sub.empty:
+            continue
         _emit_mto(d, sub)  # generated daily delivery file for the app-wide reader
-        for _, r in sub.iterrows():
-            new_rows[r["SYMBOL"]].append({
-                "Date": d.isoformat(),
-                "Open": pd.to_numeric(r.get("OPEN_PRICE"), errors="coerce"),
-                "High": pd.to_numeric(r.get("HIGH_PRICE"), errors="coerce"),
-                "Low": pd.to_numeric(r.get("LOW_PRICE"), errors="coerce"),
-                "Close": pd.to_numeric(r.get("CLOSE_PRICE"), errors="coerce"),
-                "Volume": pd.to_numeric(r.get("TTL_TRD_QNTY"), errors="coerce"),
-                "DeliveryQty": pd.to_numeric(r.get("DELIV_QTY"), errors="coerce"),
-                "DeliveryPct": pd.to_numeric(r.get("DELIV_PER"), errors="coerce"),
+        iso_d = d.isoformat()
+        opens = pd.to_numeric(sub.get("OPEN_PRICE"), errors="coerce")
+        highs = pd.to_numeric(sub.get("HIGH_PRICE"), errors="coerce")
+        lows = pd.to_numeric(sub.get("LOW_PRICE"), errors="coerce")
+        closes = pd.to_numeric(sub.get("CLOSE_PRICE"), errors="coerce")
+        vols = pd.to_numeric(sub.get("TTL_TRD_QNTY"), errors="coerce")
+        dqs = pd.to_numeric(sub.get("DELIV_QTY"), errors="coerce")
+        dps = pd.to_numeric(sub.get("DELIV_PER"), errors="coerce")
+        for sym, o, h, l, c, v, dq, dp in zip(
+            sub["SYMBOL"], opens, highs, lows, closes, vols, dqs, dps
+        ):
+            new_rows[sym].append({
+                "Date": iso_d, "Open": o, "High": h, "Low": l,
+                "Close": c, "Volume": v, "DeliveryQty": dq, "DeliveryPct": dp,
             })
+
+    if files_read == 0:
+        summary = {"files_read": 0, "symbols_written": 0, "rows_pruned": 0, "symbols_empty": 0}
+        log.info("bhavcopy: pivot skipped (0 new raw files)")
+        return summary
 
     ohlcv_root = ohlcv_dir()
     deliv_root = delivery_dir()

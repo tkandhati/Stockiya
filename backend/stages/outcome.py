@@ -39,7 +39,7 @@ _PORTFOLIO_CSV = _PROJECT_ROOT / "data" / "portfolio.csv"
 
 stage_id = "O"
 
-HORIZONS_DAYS = [90, 180]   # snapshots taken at these offsets from entry
+HORIZONS_DAYS = [30, 90, 180]   # snapshots taken at 30d (near-term demand), 90d, 180d
 
 # ---- Label schema versioning (2026-07-17) ----------------------------------
 # Bumped when the semantics of any label field change. Tuners can filter by

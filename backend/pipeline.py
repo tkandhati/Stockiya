@@ -357,8 +357,20 @@ class PipelineResult:
 
 
 # --------------------------------------------------------------------------- #
-# Tracing — JSONL on disk. One file per run-date per ticker.
+# Tracing — legacy per-day JSONL (OPT-IN since 2026-11-26).
+#
+# Writing 350-450 separate `data/traces/run_<date>_<ticker>.jsonl` files every
+# day caused ~90,000 files/year and heavy disk I/O. The live engine now writes
+# ONE bounded rolling profile per stock (`data/profiles/<SYMBOL>.jsonl`, 90d
+# cap — see `backend/stock_profile.py`). Set STOCKYA_LEGACY_PER_DAY_TRACES=1
+# to re-enable the old per-day-per-ticker trace files for deep debugging.
 # --------------------------------------------------------------------------- #
+
+def _legacy_traces_enabled() -> bool:
+    return os.environ.get("STOCKYA_LEGACY_PER_DAY_TRACES", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
 
 def _trace_path(today_iso: str, symbol: str) -> Path:
     safe = symbol.replace("/", "_").replace(":", "_")
@@ -366,6 +378,8 @@ def _trace_path(today_iso: str, symbol: str) -> Path:
 
 
 def _append_trace(ctx: PipelineContext, payload: dict) -> None:
+    if not _legacy_traces_enabled():
+        return
     p = _trace_path(ctx.today_iso, ctx.symbol)
     payload = {"ts": datetime.now(IST).isoformat(timespec="seconds"),
                "trace_id": ctx.trace_id, "symbol": ctx.symbol,

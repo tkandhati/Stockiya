@@ -2,7 +2,7 @@
 
 > **Don't invent. Follow the institutions. Enter early, exit early — on volume alone.**
 
-Local web app that surfaces up to **3 Indian (Nifty Total Market) stock picks per day** for a **swing hold — 3 weeks to 3 months typical, up to 6 months for runners**. Pure volume strategy: picks are stocks where **institutions are visibly building a Wyckoff accumulation base and today's tape confirms it**. Deterministic, no LLM, RL-ready.
+Local web app that surfaces up to **3–5 Indian NSE stock picks per day** (top **350** liquid NSE names from `config/universe_custom.txt` via `STOCKYA_UNIVERSE_LIMIT=350`; cleaned in-code `NIFTY_300` fallback) to identify **institutional volume accumulation with high near-term (30-day) demand potential**. Deterministic, volume-only, no LLM, bounded disk footprint, RL-ready.
 
 > **Honest holding-time expectation.** T1 (+8%) is expected around day 21 (~3 weeks) for a working setup. Median full lifecycle is 3-5 weeks to T1, then 1-3 more months to T2 or exit. Day-180 is the outer hard cap (not a target). Losers exit inside 1-15 sessions on stop or trajectory flip.
 
@@ -12,13 +12,15 @@ Local web app that surfaces up to **3 Indian (Nifty Total Market) stock picks pe
 
 ## What it does
 
-1. **Screens the Nifty Total Market universe** (~750 NSE names) every day for Wyckoff Phase-C or Phase-D accumulation footprints — institutional buying *before* price runs.
-2. **Waits for a Volume-Spread-Analysis trigger bar** — Sign-of-Strength, pocket pivot, or no-supply test. Any one fires the entry.
-3. **Requires anchored-VWAP hold** — price above the institutional cost-basis line from the base low.
-4. **Picks 0–3 setups** that clear all three checks. Quality over quantity — if nothing qualifies, you see *"nothing actionable today"*, plus a "closer-to-passing" watchlist and near-misses so you can see what the chain is doing.
-5. **Every pick ships with** entry, ATR-adaptive stop, 1R / 2R target ladder, day-45 / 90 / 180 milestones, and an auditable point-by-point volume checklist.
-6. **Daily exit-watch** on every held pick: OBV divergence, churning, ≥3 distribution days, anchored-VWAP break, or climax reversal → early exit alert. We drop as early as we entered.
-7. **Every decision is traced** to `data/traces/run_<date>_<ticker>.jsonl` — the RL training dataset for tomorrow.
+1. **Screens the configured NSE volume universe** (`config/universe_custom.txt`, ~450 top-by-market-cap names; cleaned in-code `NIFTY_300` fallback) using turn-key India-native **NSE bhavcopy** data (`DATA_SOURCE=bhavcopy`, default — downloads only missing daily files, pivots to a rolling per-symbol cache, emits delivery `MTO_*.DAT`, and erases bulky raw dumps; zero Yahoo 429s). Legacy `DATA_SOURCE=yahoo` and offline `DEMO_MODE=1` are also supported.
+2. **Enforces hard distribution & safety gates** — `[HR]` Hard Rejects, `[LTV]` Long-Term Distribution Veto (OBV-90d < 0, with early-coil carve-out), and `[DV]` Distribution Veto (`block` mode — rejects weak-close spikes, gap-up bull traps, and distribution-day clusters).
+3. **Scores accumulation + breakout structure** via the v3 soft-gate composite (`[ACS]`, `[AC]`, `[LT]`, `[CS]`, `[VD]`, `[BR]`) and attaches a sequential **5-filter Buy-Readiness verdict** (`buy` / `watch` / `avoid`) so weak flow or missing triggers are never disguised by a high composite average.
+4. **Renders a focused Two-Section UI** (`/` + `/stock/:symbol` drill-down):
+   - **Section 1 — Top picks (by volume)**: 0–5 setups with entry, ATR-adaptive stop, 1R / 2R target ladder, day-45 / 90 / 180 milestones, readiness badge, and an auditable point-by-point volume checklist.
+   - **Section 2 — Recent-picks monitoring dashboard**: tiled leaderboards over the last 45–60 days of open picks (top 5 by relative volume over 15/30/45/60 sessions, top 5 by delivery %, accumulation/repeat tiles, plus pullback re-entry setups).
+   *(Additional pages — My Positions, Price Trend, Backtest, Data Health — remain on disk and are reversible in `frontend/src/App.tsx`.)*
+5. **Logs explicit coverage & retention** — every run prints a per-reason `NOT ANALYZED` roll-up and enforces a central archive/retention policy (`backend/data_archive.py`).
+6. **Every stock maintains a bounded rolling profile** at `data/profiles/<SYMBOL>.jsonl` (1 file per stock, 90 trading days max, ~12 MB total forever) feeding a daily **30-day high-demand watch** in `data/summaries/summary_<date>.md` and `T+30 / T+90 / T+180` outcomes in `data/traces/outcomes.jsonl`.
 
 Read [PRINCIPLES.md](./PRINCIPLES.md) for the investing rule-set.
 Read [ARCHITECTURE.md](./ARCHITECTURE.md) §0-§0.3 for the current-spine walkthrough.
@@ -57,34 +59,33 @@ Data availability follows `backend/fetch.py`: demo fixtures when
 
 ## Architecture — pipeline of swappable stages
 
-**Live spine (2026-07-04): v3 soft-gate composite.**
+**Live spine: v3 soft-gate composite + hard distribution vetoes (`[LTV]`, `[DV]`).**
 
 ```
                        ┌─ rejected ─► trace log ─► RL replay buffer
                        │
 [U] Universe ─► [I] Ingest ─► [HR] Hard Rejects ─►     ← hard gates: short-circuit
-    ▲                                                    (I gains finalized-bar
-    │  drops NaN OHLC / zero-vol /                        hygiene — 2026-07-17)
-    │  partial-session bars
-[ACS] Accum-Screen ─► [AC] Accumulation ─►
+    ▲                                                    (I has finalized-bar
+    │  drops NaN OHLC / zero-vol /                        hygiene; NOT ANALYZED
+    │  partial-session bars                               roll-up logged)
+[ACS] Accum-Screen ─► [AC] Accumulation ─► [LTV] Long-Term Dist Veto (hard gate, early-coil carve-out) ─►
 [LT] Long-Term ─► [CS] Consolidation ─► [VD] Volume/Div ─► [BR] Breakout ─►
-[DV] Distribution Veto (shadow-mode default; block-mode auto-promotes to hard gate)
+[DV] Distribution Veto (block mode — hard gate since 2026-09-02)
                                                           ↓
                             S = Σ wᵢ · mᵢ                composite score
                             ↓
                             filter: S ≥ COMPOSITE_TAU
                             ↓
-[RK] Rank ─► quality guard (ATR ≤ 3.0% + confirmed accumulation)
+[RK] Rank ─► quality guards (ATR ≤ 3.0% + confirmed accumulation + exclude late/missed + day-0 exit coherence)
                             │   └─ if 0 confirmed: 1 watch-grade pre-breakout LEAD
                             │        (τ relaxed; ATR + accumulation + coherence kept)
                             ↓
-            [PS] Position Size ─► [H] Hypothesis+Exit ─► [R] Render ─► UI
-                                    │                     (attaches           │
-                                    │              accumulation_assessment    │
-                                    │                     envelope)           │
+            [PS] Position Size ─► [H] Hypothesis+Exit ─► [R] Render ─► UI (Section 1 + Section 2)
+                                    │                     (attaches buy_readiness,
+                                    │              accumulation_assessment, section2_dashboard)
                                                                               │
                                                                      └─► [O] Outcome
-                                                                           T+90 / T+180
+                                                                           horizon_days + T+90 / T+180
                                                                            feeds tuner
 ```
 
@@ -163,27 +164,37 @@ backend/
 │   ├── wyckoff.py     [WY]     scored — Phase C / Phase D confidence  *(new, in-progress)*
 │   ├── vsa.py         [VSA]    trigger — SOS / pocket-pivot / no-supply *(new, in-progress)*
 │   ├── avwap.py       [AVWAP]  scored — anchored-VWAP hold             *(new, in-progress)*
-│   ├── distribution_veto.py [DV] anti-trick hygiene (shadow/block)    *(new 2026-07-17)*
-│   ├── rank.py        [RK]     confirmation-strength ranker + bonuses
+│   ├── lt_distribution_veto.py [LTV] hard gate — OBV-90d < 0 veto (early-coil carve-out)
+│   ├── distribution_veto.py [DV] anti-trick hygiene (block mode active since 2026-09-02)
+│   ├── rank.py        [RK]     confirmation-strength ranker + bonuses + quality guards
 │   ├── hypothesis.py  [H]      entry / ATR-stop / 1R / 2R / exits + accumulation_assessment envelope + entry_stage + date_labels
 │   ├── render.py      [R]      writes data/picks_<date>.json (schema v8)
 │   ├── exit_watch.py  [EX]     daily volume-based early-exit scan       *(new, in-progress)*
-│   └── outcome.py     [O]      T+90 / T+180 outcome — label schema v2 (mtm + realized + is_open)
+│   └── outcome.py     [O]      pick horizon_days + T+90 / T+180 outcome — label schema v2 (mtm + realized + is_open)
 │
-├── action_labels.py            9-state advisory ladder (MAINTAIN / MONITOR / REVIEW / EXTEND / TAKE_PROFIT / EXIT_*)  *(new 2026-07-17)*
-├── entry_stage_label.py        11-state pre/at/post-breakout ladder (DEEP_BASE / COILED_PRE_BREAKOUT / AT_PIVOT_NO_DEMAND / BREAKOUT_CONFIRMED_TODAY / POST_BREAKOUT_* / LATE_CHASE / FAILED_BREAKOUT_RETEST)  *(new 2026-07-21)*
-├── sliding_window_learn.py     event-driven CC trigger every 5 T+90 outcomes                                          *(new 2026-07-17)*
-├── positions_view.py           list_active_positions + _action_for (priority-corrected 2026-07-17)
+├── stock_profile.py            per-stock rolling volume profile (1 file/stock, 90d cap) + 30d demand scorer *(2026-11-26)*
+├── run_logger.py               per-day refresh log (data/logs/run_<date>.log) + 7-step progress tracker     *(2026-11-26)*
+├── bhavcopy_fetch.py           turn-key NSE EOD download → pivot → erase cycle + MTO_*.DAT emission  *(2026-10-02)*
+├── data_archive.py             central retention / archive / purge policy for all data files          *(2026-10-02)*
+├── section2_dashboard.py       Section 2 tiled monitoring leaderboards over recent-picks cohort       *(2026-10-02)*
+├── pullback_setups.py          11-rule impulse → VDU pullback → breakout setups on prior open picks   *(2026-09-19)*
+├── buy_readiness.py            sequential 5-filter BUY-readiness verdict (buy / watch / avoid)        *(2026-09-08)*
+├── tuning_log.py               diagnostic tuning-log generator                                        *(2026-09-13)*
+├── yf_session.py               throttled Yahoo adapter + curl_cffi + persistent delisted cache        *(hardened 2026-10-08)*
+├── action_labels.py            9-state advisory ladder (MAINTAIN / MONITOR / REVIEW / EXTEND / TAKE_PROFIT / EXIT_*)
+├── entry_stage_label.py        11-state pre/at/post-breakout ladder
+├── sliding_window_learn.py     event-driven CC trigger every 5 T+90 outcomes
+├── positions_view.py           list_active_positions + _action_for (priority-corrected)
 │
-│   Legacy stages (retired but still on disk during the rewire):
-│   ├── lt_flow.py, consolidation.py, volume.py, breakout.py
+│   Active v3 stages:
+│   ├── accum_screen.py, accumulation.py, lt_flow.py, consolidation.py, volume.py, breakout.py
 ├── signals/                ← facade over volume_signals.py
-├── volume_signals.py       ← all indicator math (1100 lines, one engine)
+├── volume_signals.py       ← all indicator math (one engine)
 ├── block_deals.py          ← NSE block/bulk CSV downloader + 30d aggregator (+ rolling 7d-vs-30d trend)
-├── delivery.py             ← NSE MTO delivery-% best-effort fetcher + file-only reader + rolling 5d/20d   *(fetch 2026-07-26)*
-├── reasoning_points.py     ← builds the pick "reasoning checklist" steps (incl. always-visible delivery load status)  *(new 2026-07-26)*
-├── universe.py             ← Nifty Total Market volume universe (config/nifty_total_market.csv) + configurable discovery universes
-├── yahoo.py, fetch.py      ← data source adapters
+├── delivery.py             ← NSE MTO delivery-% reader + best-effort fetcher + rolling 5d/20d
+├── reasoning_points.py     ← builds the pick "reasoning checklist" steps (incl. always-visible delivery load status)
+├── universe.py             ← VOLUME_UNIVERSE from config/universe_custom.txt (~450; NIFTY_300 fallback) + dead-ticker cleanup
+├── yahoo.py, fetch.py      ← data source adapters (bhavcopy default, yahoo legacy)
 ├── demo_data.py            ← DEMO_MODE=1 synthetic OHLCV
 ├── nightly.py, weekly.py   ← cron entry points
 ├── catchup.py              ← self-heal on middleware boot
@@ -199,14 +210,16 @@ frontend/
 └── src/                    ← Vite + React + TypeScript + Tailwind
 
 data/
-├── picks_<YYYY-MM-DD>.json ← today's picks (served to UI)
-├── traces/                 ← per-ticker JSONL stage trace — the RL dataset
-│   ├── run_<date>_<ticker>.jsonl
-│   └── outcomes.jsonl      ← T+90 / T+180 realized returns
-├── deals/                  ← cached NSE block + bulk deal CSVs
-├── delivery/               ← NSE MTO delivery-% files (auto-fetch best-effort + manual drop)
-├── portfolio.csv           ← every pick the engine ever surfaced
-└── portfolio_weekly.csv    ← Friday closes for open picks
+├── logs/                     ← daily step-by-step refresh logs (run_<date>.log, 14d cap) + rotating middleware.log
+├── profiles/                 ← 1 rolling volume profile per stock (<SYMBOL>.jsonl, 90d cap, ~12 MB total)
+├── summaries/                ← compact daily funnel + top-10 30-day demand watch (summary_<date>.md, 30d→archive→120d purge)
+├── picks_<YYYY-MM-DD>.json   ← today's picks (served to UI; 60d→archive→180d purge)
+├── traces/
+│   └── outcomes.jsonl        ← T+30 / T+90 / T+180 realized returns (protected)
+├── deals/                    ← cached NSE block + bulk deal CSVs
+├── delivery/                 ← NSE MTO delivery-% files (generated from bhavcopy; 45d cap)
+├── portfolio.csv             ← every pick the engine ever surfaced (protected)
+└── portfolio_weekly.csv      ← Friday closes for open picks
 
 test_data/                  ← manual drop-zone for NSE historical CSVs (offline testing)
 └── <SYMBOL>.csv            ← raw NSE export (DATE, SERIES, OPEN, HIGH, LOW, …) — see test_data/README.md
@@ -258,14 +271,15 @@ See [WEEKLY_TRACKING.md](./WEEKLY_TRACKING.md) — what to monitor weekly, bi-we
 | ✅ done | Champion-challenger tuner (`scripts/tune_weights.py`, monotone metric) |
 | ✅ done | NIFTY 500 universe + `STOCKYA_UNIVERSE=custom` file loader |
 | ✅ done | Empty-state UI collapsed to one tabbed `ClosestToFiringPanel` |
-| ✅ done | Precision-first refit dark-launch (2026-07-17): signed-pressure primitives, ingest hygiene, distribution veto `[DV]` in shadow, classified deal flow, `accumulation_assessment` envelope. See CHANGELOG for the full contract; flip `distribution_veto_mode` in `config/stage_weights.json` to activate. (2026-07-24: `[VD]` now emits `signed_pressure_ewm` to the trace — still shadow/unweighted. Do **not** flip the veto: a 2-week run shows it would cull ~35% of breakout candidates, ~90% from one rule. See `ideas.md` → KIMI3 verdict.) |
-| ✅ done | Balanced-holding foundation (2026-07-17): action-priority correction (URGENT bug fix — stop/T2/T1 now precede distribution/day_180/end_date), outcome label v2 (mtm/realized split with is_open flag), split-date advisory labels, 9-state action ladder, sliding-window trigger every 5 T+90 outcomes with auto champion-challenger invocation (tuner's `MIN_OUTCOMES_TO_TUNE=20` floor + strict-beat ratchet gate every write). 13 medium/larger items parked in `ideas.md` D–P. |
+| ✅ done | Precision-first refit & distribution guards: signed-pressure primitives, ingest hygiene, `[LTV]` long-term distribution veto, `[DV]` distribution veto flipped to **`block`** (2026-09-02), `EXCLUDE_LATE_ENTRY=True`, distribution-risk tier guard (`STOCKYA_DISTRIBUTION_TIER_GUARD=1`), and sequential 5-filter `buy_readiness` verdict (`backend/buy_readiness.py`, 2026-09-08). |
+| ✅ done | Balanced-holding foundation (2026-07-17): action-priority correction (stop/T2/T1 precede distribution/day_180/end_date), outcome label v2 (mtm/realized split with `is_open`), split-date advisory labels, 9-state action ladder, sliding-window trigger every 5 T+90 outcomes with auto champion-challenger invocation (`MIN_OUTCOMES_TO_TUNE=20` floor + strict-beat ratchet). |
+| ✅ done | Turn-key NSE bhavcopy adapter (`backend/bhavcopy_fetch.py`, 2026-10-02): default `DATA_SOURCE=bhavcopy` downloads only missing daily files, pivots `VOLUME_UNIVERSE` to rolling per-symbol CSVs, generates `MTO_*.DAT` delivery files, pulls bulk/block deals, and erases raw dumps; central retention policy in `backend/data_archive.py`. |
+| ✅ done | Two-Section Simple UI & Section 2 Tiled Dashboard (`backend/section2_dashboard.py`, `backend/pullback_setups.py`, `frontend/src/components/Section2Dashboard.tsx`, 2026-09-19 → 2026-10-02) + owner-supplied ~450-name `config/universe_custom.txt` + Yahoo persistent delisted negative cache & Phase 1.5 re-sweep + per-run `NOT ANALYZED` roll-up log (2026-10-08 → 2026-10-15). |
 | ⏳ next | Wire `stages/wyckoff.py`, `vsa.py`, `avwap.py` into `PER_TICKER_CHAIN` (see AGENT_HANDOFF.md for step-by-step) |
 | ⏳ next | `stages/exit_watch.py` daily scan on held picks |
 | ⏳ next | ATR20-normalized thresholds + regime vol-clock in `stages/regime.py` |
 | ⏳ next | Backtest v3 spine over trailing 12 months to seed champion metric |
 | ⏳ next | Contextual-bandit tuner (once ~3 months of outcomes accumulated) |
-| ⏳ next | NSE bhavcopy adapter (replaces yfinance for India-native data) |
 | ⏳ later | Offline RL (CQL/IQL) for per-stage threshold tuning |
 
 ---

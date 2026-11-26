@@ -49,9 +49,27 @@ from .schemas import (  # noqa: E402
     TakePositionRequest,
 )
 
+from logging.handlers import RotatingFileHandler
+
+_LOG_DIR = _PROJECT_ROOT / "data" / "logs"
+_LOG_DIR.mkdir(parents=True, exist_ok=True)
+_log_handlers: list[logging.Handler] = [logging.StreamHandler()]
+try:
+    _log_handlers.append(
+        RotatingFileHandler(
+            _LOG_DIR / "middleware.log",
+            maxBytes=5 * 1024 * 1024,  # 5 MB per file, 2 backups = <=15 MB total
+            backupCount=2,
+            encoding="utf-8",
+        )
+    )
+except OSError:
+    pass
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=_log_handlers,
 )
 
 app = FastAPI(title="Stockiya", version="0.2.0")

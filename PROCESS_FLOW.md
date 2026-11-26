@@ -81,16 +81,16 @@ integration points are `backend/orchestrator.py::run_universe`,
 
 | Source | Cached at | Why |
 |---|---|---|
-| Yahoo Finance — 1y daily OHLCV per ticker | in-memory per run | Price + volume tape |
-| Yahoo Finance — `^CNX100` 1y | in-memory per run | Regime index — large-cap market-direction proxy (independent of the scan universe) |
-| NSE block-deal CSV (`archives.nseindia.com/.../block.csv`) | `data/deals/block_<date>.csv` | Bonus rank signal |
-| NSE bulk-deal CSV | `data/deals/bulk_<date>.csv` | Bonus rank signal |
-| NSE delivery / MTO ("Security-wise Delivery Position") — **best-effort auto-fetch** (`fetch_and_cache_delivery`, wired into `nightly.py`; no-op behind firewall) **+ manual offline drop** fallback | `data/delivery/delivery_<date>.csv` | Advisory delivery % + rolling 5d/20d (accumulation vs churn) on picks + positions; surfaced as a reasoning step with **always-visible load status**; not in scoring (parked) |
-| `backend/universe.py:VOLUME_UNIVERSE` | repo CSV (`config/nifty_total_market.csv`) | The Nifty Total Market volume-strategy tickers (~750) |
-| `data/portfolio.csv` | persistent CSV | Open picks tracked for outcome |
-| `data/picks_<prior_date>.json` | persistent JSON | Self-heal on middleware boot |
+| **NSE Bhavcopy (`sec_bhavdata_full_*.csv`) — default (`DATA_SOURCE=bhavcopy`)** | Temp `data/bhavcopy_raw/` (erased after pivot) → rolling per-symbol `data/ohlcv/*.csv` | Turn-key India-native EOD OHLCV + delivery for the whole market (`backend/bhavcopy_fetch.py`); zero Yahoo 429s |
+| Yahoo Finance — required-interval OHLCV *(legacy `DATA_SOURCE=yahoo`)* | `data/yf_cache/` (+ `_delisted.json` persistent negative cache) | Fallback price + volume tape (`yf_session.py`, 1-call/stock memo + Phase 1.5 re-sweep) |
+| Yahoo Finance — `^CNX100` / macro indices | `data/yf_cache/` (~18h TTL) | Regime index + scoring-neutral macro context (`STOCKYA_MACRO_CONTEXT=0` for fully offline) |
+| NSE block-deal & bulk-deal CSVs | `data/deals/block.csv`, `bulk.csv`, `all.csv` | Bonus rank signal + classified institutional deal flow (pulled automatically in bhavcopy cycle) |
+| NSE delivery / MTO (`MTO_*.DAT` + per-symbol side-car) | `data/delivery/` | Emitted directly from bhavcopy (`STOCKYA_BHAVCOPY_EMIT_MTO=1`) or best-effort MTO fetch / manual drop; advisory delivery % + rolling 5d/20d |
+| `backend/universe.py:VOLUME_UNIVERSE` | `config/universe_custom.txt` (top 350 via `STOCKYA_UNIVERSE_LIMIT=350`; cleaned `NIFTY_300` fallback) | Live volume-strategy tickers (dead/renamed stripped via `_DEAD_OR_RENAMED`) |
+| `data/portfolio.csv` | persistent CSV | Open picks tracked for Section 2 cohort, exit-watch, and outcomes |
+| `data/picks_<prior_date>.json` | persistent JSON (archived to `data/archive/picks/` after 120d) | Self-heal on middleware boot, pick history, and Section 2 repeat counts |
 
-Set `DEMO_MODE=1` to swap Yahoo for `backend/demo_data.py` synthetic fixtures — fully offline-safe for dev.
+Set `DEMO_MODE=1` to swap live data for `backend/demo_data.py` synthetic fixtures — fully offline-safe for dev.
 
 ---
 
@@ -101,7 +101,7 @@ Each stage is one file in `backend/stages/` with signature `run(ctx) -> StageRes
 | Stage | File | Algorithm | Math summary |
 |---|---|---|---|
 | **[RG] Regime** | `stages/regime.py` | Index trend + vol clock | `close(^CNX100) > sma(^CNX100, 50)`; ATR20% sets per-day volatility multiplier for downstream thresholds |
-| **[U] Universe** | `stages/universe.py` | Membership check | `symbol ∈ VOLUME_UNIVERSE` (Nifty Total Market, ~750) |
+| **[U] Universe** | `stages/universe.py` | Membership check | `symbol ∈ VOLUME_UNIVERSE` (top 350 from `config/universe_custom.txt`; cleaned `NIFTY_300` fallback) |
 | **[I] Ingest** | `stages/ingest.py` | Fetch 180 daily bars + as-of slice + finalized-bar hygiene | Pulls 180d daily; if `ctx.today_iso` is a past date, slices bars to that date (no lookahead) and overrides snapshot.current with the as-of close. **2026-07-17 hygiene** — drops NaN OHLC rows, non-positive-volume rows, and (live only) the last bar if IST-time is before 15:35 (partial session). Trace records `dropped_malformed`, `dropped_partial_session`, `has_full_lookback` (≥ 260 bars). |
 | **[HR] Hard rejects** | `stages/hard_rejects.py` | Safety gate | `ret_30d ≤ +25 %` **AND** `close ≤ 1.15 × sma(50)` **AND** no auditor-exit / SEBI flag / promoter-pledge > 50 % |
 | **[WY] Wyckoff phase** | `stages/wyckoff.py` *(new)* | Phase A→D classifier, scored | Detects Phase C (spring: narrow-range low-vol undercut of Phase-A low) or Phase D (SOS: wide-range up-close ≥ 1.5×ADV50, above 150d MA). Score = phase confidence × phase-preference weight (C=1.0, D=0.9). Replaces the retired [LT]+[CS]+[VD] AND-chain. |
@@ -110,10 +110,10 @@ Each stage is one file in `backend/stages/` with signature `run(ctx) -> StageRes
 | **[RK] Rank** | `stages/rank.py` | Confirmation-strength score | `wy_score + avwap_score + vsa_margin + 0.5 × bonus_signal_count`, sorted desc, top N (default 3) |
 | **[PS] Position Sizer** | `position_sizer.py` | Risk-of-account share count, ATR-adaptive stop | `entry = close`, `stop = entry − max(0.08 × entry, 2 × ATR20)`, `R = entry − stop`, `shares = floor(account × 0.01 / R)`, `T1 = entry + R`, `T2 = entry + 2R` |
 | **[H] Hypothesis** | `stages/hypothesis.py` | Template-built rationale + adaptive exits | Entry/stop/T1/T2 + 3-scenario exit (target-hit, distribution-flip, time-stop) + day-45/90/180 milestones |
-| **[DV] Distribution veto** *(2026-07-17)* | `stages/distribution_veto.py` | Anti-institutional-trick hygiene, runs last in chain | Three deterministic checks: (a) **weak-close spike** — volume-z ≥ 2.0 AND close ≤ bottom third of range; (b) **gap-up weak-close** — Open ≥ 2 % above prev.Close AND close in bottom half of range; (c) **dist-day cluster** — ≥ 3 sessions in last 15 with down-close AND volume > ADV20. Mode controlled by `config/stage_weights.json → distribution_veto_mode`: `"shadow"` (default, trace-only) or `"block"` (auto-promoted to hard gate, short-circuits selection). |
-| **[R] Render** | `stages/render.py` | JSON write + accumulation assessment envelope + entry-stage label | Atomic write to `data/picks_<date>.json` (**schema v8**, 2026-07-21). Each pick carries: `accumulation_assessment` — advisory metadata: `level ∈ {emerging, building, strong, ready, distribution}`, `participant_evidence ∈ {inferred, disclosed_large_client}`, `score_0_100`, `data_confidence`, `contradictions`, `would_veto_shadow`; **and** `entry_stage ∈ {DEEP_BASE, BUILDING_BASE, COILED_PRE_BREAKOUT, AT_PIVOT, AT_PIVOT_NO_DEMAND, BREAKOUT_CONFIRMED_TODAY, POST_BREAKOUT_HEALTHY, POST_BREAKOUT_EXTENDED, LATE_CHASE, FAILED_BREAKOUT_RETEST, DATA_UNAVAILABLE}` + `entry_stage_features` audit dict. **Never gates selection.** Classifier is `backend/entry_stage_label.py`. |
+| **[DV] Distribution veto** | `stages/distribution_veto.py` | Anti-institutional-trick hygiene, runs last in chain | Three deterministic checks: (a) **weak-close spike** — volume-z ≥ 2.0 AND close ≤ bottom third of range; (b) **gap-up weak-close** — Open ≥ 2 % above prev.Close AND close in bottom half of range; (c) **dist-day cluster** — ≥ 3 sessions in last 15 with down-close AND volume > ADV20. Mode controlled by `config/stage_weights.json → distribution_veto_mode`: **`"block"` (active hard gate since 2026-09-02)** or `"shadow"` (trace-only). |
+| **[R] Render** | `stages/render.py` | JSON write + buy_readiness + Section 2 dashboard | Atomic write to `data/picks_<date>.json` (**schema v8**). Each pick carries `buy_readiness` (5-filter sequential verdict: `buy`/`watch`/`avoid`), `accumulation_assessment`, and `entry_stage`. Top-level payload also carries `section2_dashboard` (tiled leaderboards over 45–60d open picks) and `pullback_setups`. |
 | **[EX] Exit-watch** | `stages/exit_watch.py` *(new)* | Volume-based early-exit scan on open picks | Fires if any: OBV-20d neg divergence at new 20d high; churning bar (vol top-20% of 50d, spread bottom-20%, close near open); ≥ 3 distribution days in 15 sessions; two consecutive closes < AVWAP; climax-vol + reversal |
-| **[O] Outcome** | `stages/outcome.py` | T+90 / T+180 return logger | Reads open picks from `portfolio.csv`, fetches close at horizon, writes return to `outcomes.jsonl` |
+| **[O] Outcome** | `stages/outcome.py` | Horizon + T+30 / T+90 / T+180 return logger | Wired into `nightly.py` (and runnable standalone). Reads open picks from `portfolio.csv`, records **each pick's own `horizon_days`** *and* standard T+30 / T+90 / T+180 with catch-up firing, as-of-target pricing, and idempotency; writes label schema v2 (`mtm` + `realized` + `is_open`) to `outcomes.jsonl`. |
 
 All raw indicator math lives in `backend/indicators.py` as pure functions (no I/O, lookahead-safe). Stages import it; nothing recomputes.
 
@@ -124,8 +124,10 @@ All raw indicator math lives in `backend/indicators.py` as pure functions (no I/
 | Path | Written by | Contents |
 |---|---|---|
 | `data/picks_<YYYY-MM-DD>.json` | `[R] Render` | Today's 0–3 picks with full payload (entry, stop, T1, T2, shares, evidence, time stops, **accumulation_assessment**, **entry_stage** + **entry_stage_features**, **date_labels**). `PICKS_SCHEMA_VERSION = 8`. |
-| `data/traces/run_<date>_<ticker>.jsonl` | every stage | Per-stage features, score, evidence — the RL feature dataset. Includes `[DV]` rows with `would_veto` / `veto_reasons` / `dist_day_count_15` even in shadow mode. |
-| `data/traces/outcomes.jsonl` | `[O] Outcome` | Per-pick return at T+90 / T+180. **Label schema v2** (2026-07-17): `mtm_return_pct` (always defined) + `is_open` + `realized_return_pct` (populated only when position closed) + `exit_reason_final` + `label_schema_version=2`. Legacy `return_pct` retained as MTM alias. |
+| `data/profiles/<SYMBOL>.jsonl` | `stock_profile.py` | **1 rolling volume profile per stock** (~350 files total, capped at 90 trading days, ~12 MB total) with 30-day forward-demand persistence metrics (`accum_streak`, `accum_days_15`, `score_trend_5d`, `demand_30d_score`). Supersedes per-day `data/traces/run_*.jsonl`. |
+| `data/summaries/summary_<YYYY-MM-DD>.md` | `run_summary.py` | Daily funnel + picks + top-10 **30-day high-demand accumulation watch** (archived after 30d, purged at 120d). |
+| `data/logs/run_<YYYY-MM-DD>.log` | `run_logger.py` | One step-by-step refresh log per day showing completed/remaining steps and per-50-stock progress (pruned after 14d). |
+| `data/traces/outcomes.jsonl` | `[O] Outcome` | Per-pick return at T+30 / T+90 / T+180. **Label schema v2**: `mtm_return_pct` + `is_open` + `realized_return_pct` + `exit_reason_final` + `label_schema_version=2`. |
 | `data/learning_events/sliding_*.json` | `sliding_window_learn` | One event per 5 T+90 outcomes. Contains per-stage IC (Pearson r) over the last 5 outcomes + champion-challenger decision (refused_min_outcomes / reject_ratchet / bootstrap / accept / would_accept_dry_run). Atomic write. Append-only across time. |
 | `data/learning_events/state.json` | `sliding_window_learn` | Idempotency state — `last_processed_count`, `events_written`, `last_event_ts`. |
 | `data/portfolio.csv` | `[H] Hypothesis` | Append-only ledger: `trace_id, entry_date, entry, stop, T1, T2, shares` |
@@ -526,6 +528,7 @@ Renders two sections:
 | Interval | Job | Module |
 |---|---|---|
 | Once daily, post-EOD (16:30 IST) | Full pipeline (also writes `daily_diagnostic.md`, position traces, outcomes, and archives aged data) | `backend/nightly.py` |
+| Within every offline bhavcopy run | Enforce central retention/archive policy (erase `bhavcopy_raw`, prune `MTO_*.DAT` > 45d, archive `picks_*.json` > 120d) | `backend/data_archive.py` |
 | Within the nightly run (or standalone) | Archive aged dated files to `data/archive/<family>/` (move, not delete) | `backend/archive.py` |
 | Once daily, post-EOD (17:15 IST) | Exit-watch scan on every open pick | `backend/stages/exit_watch.py` |
 | On middleware boot | Backfill: walk every missing trading day since the last picks file (capped at 30) | `backend/catchup.py` |

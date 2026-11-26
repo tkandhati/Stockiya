@@ -307,23 +307,45 @@ def _volume_universe_file() -> Path:
     return Path(raw).expanduser() if raw else _CUSTOM_UNIVERSE_PATH
 
 
+def _volume_universe_limit() -> int:
+    """Max symbols to keep in VOLUME_UNIVERSE (default 350; 0 = unlimited).
+
+    config/universe_custom.txt is ordered top-by-market-cap, so capping at 350
+    keeps the top 350 liquid NSE names while cutting daily scan time and
+    profile count proportionally. Override via STOCKYA_UNIVERSE_LIMIT.
+    """
+    raw = os.environ.get("STOCKYA_UNIVERSE_LIMIT", "350")
+    try:
+        return max(0, int(float(raw)))
+    except (TypeError, ValueError):
+        return 350
+
+
 def _load_volume_universe() -> tuple[list[str], str, str]:
     """(symbols, name, label) — owner file if present, else the in-code fallback."""
     path = _volume_universe_file()
+    limit = _volume_universe_limit()
     names = _read_symbol_file(path)
     if names:
+        if limit and len(names) > limit:
+            log.info("Volume universe: capping %d symbols from %s to top %d "
+                     "(STOCKYA_UNIVERSE_LIMIT=%d).", len(names), path.name, limit, limit)
+            names = names[:limit]
         if len(names) < 100:
-            # Respect the file, but make a suspiciously short "top 500" loud.
+            # Respect the file, but make a suspiciously short "top 350" loud.
             log.warning(
-                "Volume universe from %s has only %d symbol(s) — expected ~500. "
+                "Volume universe from %s has only %d symbol(s) — expected ~350. "
                 "Using it as-is; check the file if that's unintended.",
                 path.name, len(names),
             )
         log.info("Volume universe: %d symbols from %s.", len(names), path.name)
         return names, "custom-file", f"Custom ({path.name})"
+    fallback = list(NIFTY_TOTAL_MARKET)
+    if limit and len(fallback) > limit:
+        fallback = fallback[:limit]
     log.info("Volume universe: %s file absent/empty — using in-code NIFTY_300 "
-             "fallback (%d names).", _volume_universe_file().name, len(NIFTY_TOTAL_MARKET))
-    return list(NIFTY_TOTAL_MARKET), "niftytotal", "Nifty Total Market"
+             "fallback (%d names).", _volume_universe_file().name, len(fallback))
+    return fallback, "niftytotal", "Nifty Total Market"
 
 
 # The volume strategy's eligibility boundary. Keep this separate from the

@@ -24,21 +24,21 @@ _OUTSIDE = "ZZ_NOT_IN_UNIVERSE.NS"
 
 
 class TestVolumeUniverseBoundary(unittest.TestCase):
-    def test_volume_universe_is_the_nifty_total_market_set(self) -> None:
-        self.assertEqual(VOLUME_UNIVERSE_LABEL, "Nifty Total Market")
-        self.assertEqual(VOLUME_UNIVERSE, tuple(NIFTY_TOTAL_MARKET))
-        # No duplicates, all Yahoo-suffixed, and the in-code Nifty 300 list.
+    def test_volume_universe_is_bounded_and_clean(self) -> None:
+        self.assertTrue(VOLUME_UNIVERSE_LABEL)
+        # No duplicates, all Yahoo-suffixed, bounded to <=350 by default.
         self.assertEqual(len(VOLUME_UNIVERSE), len(VOLUME_UNIVERSE_SET))
         self.assertGreaterEqual(len(VOLUME_UNIVERSE), 250)
+        self.assertLessEqual(len(VOLUME_UNIVERSE), 350)
         self.assertTrue(all(s.endswith(".NS") for s in VOLUME_UNIVERSE))
         self.assertNotIn(_OUTSIDE, VOLUME_UNIVERSE_SET)
 
     def test_discovery_universe_does_not_change_volume_boundary(self) -> None:
-        # Selecting a smaller discovery universe must not alter the volume set:
-        # the volume strategy always scans the Nifty Total Market list.
+        # Selecting a smaller discovery universe must not alter the volume set.
+        before = VOLUME_UNIVERSE
         small = _resolve_universe("nifty50")
         self.assertLess(len(small), len(VOLUME_UNIVERSE_SET))
-        self.assertEqual(VOLUME_UNIVERSE, tuple(NIFTY_TOTAL_MARKET))
+        self.assertEqual(VOLUME_UNIVERSE, before)
 
     def test_universe_gate_rejects_a_symbol_outside_the_volume_universe(self) -> None:
         ctx = PipelineContext(symbol=_OUTSIDE, trace_id="test", today_iso="2026-09-02")
@@ -46,7 +46,7 @@ class TestVolumeUniverseBoundary(unittest.TestCase):
         result = universe_stage.run(ctx)
 
         self.assertFalse(result.passed)
-        self.assertIn("not in Nifty Total Market", result.reason)
+        self.assertIn(f"not in {VOLUME_UNIVERSE_LABEL}", result.reason)
 
     def test_ranker_partition_drops_outside_candidate(self) -> None:
         inside = SimpleNamespace(symbol=VOLUME_UNIVERSE[0])

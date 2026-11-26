@@ -32,7 +32,7 @@ file you can open. Same OHLCV in → byte-identical trace out.**
 ## 0.1. Big picture — Wyckoff-VPA spine
 
 ```
-                    ┌── UNIVERSE (Nifty Total Market) ──┐
+                    ┌── UNIVERSE (top 350 from config/universe_custom.txt; NIFTY_300 fallback) ──┐
                     │                                    │
                     ▼ (parallel per ticker)              │
         ┌──────────── PER-TICKER PIPELINE ────────┐
@@ -82,8 +82,8 @@ file you can open. Same OHLCV in → byte-identical trace out.**
                     ▼
               early-exit alert on /api/positions
 
-        ── AT T+90 / T+180 ──
-        [O]  Outcome tracker  → outcomes.jsonl (RL reward signal)
+        ── AT PICK HORIZON_DAYS + T+30 / T+90 / T+180 (wired in nightly.py; catch-up firing) ──
+        [O]  Outcome tracker  → outcomes.jsonl (RL reward signal, label schema v2)
 ```
 
 **Contrast with the retired spine:** [LT], [CS], [VD] were three hard AND-gates
@@ -1214,19 +1214,20 @@ Yahoo Finance (yfinance)                NSE Archives
 
 | If you want to… | Look here |
 |-----------------|-----------|
-| Add a ticker to the universe | `backend/universe.py` |
-| Change the data source | `backend/fetch.py`, `backend/yahoo.py` |
-| Change signal computation | `backend/volume_signals.py` |
-| Tune hard-reject conditions | `backend/stages/hard_rejects.py` |
-| Tune LT thresholds | `backend/stages/lt_volume.py` (top constants) |
-| Tune TT thresholds | `backend/stages/trend_template.py` |
-| Tune MT thresholds | `backend/stages/mt_volume.py` |
-| Tune DD thresholds | `backend/stages/direct_deals.py` |
-| Tune BR patterns | `backend/stages/breakouts.py` |
-| Change stage weights | `backend/pipeline.py:STAGE_WEIGHTS` |
-| Change min composite floor | `backend/orchestrator.py:DEFAULT_MIN_COMPOSITE` |
-| Change max daily picks | `backend/orchestrator.py:DEFAULT_TOP_N` |
-| Change entry/target/stop % | `backend/stages/hypothesis.py` |
+| Edit the live volume universe (top 350 via `STOCKYA_UNIVERSE_LIMIT`) | `config/universe_custom.txt` (loaded by `backend/universe.py`; cleaned `NIFTY_300` fallback) |
+| Per-stock rolling volume profile & 30-day demand scorer | `backend/stock_profile.py` (`data/profiles/<SYMBOL>.jsonl`, 90d cap) |
+| Daily step-by-step refresh log | `backend/run_logger.py` (`data/logs/run_<YYYY-MM-DD>.log`, 14d cap) |
+| Change or diagnose NSE bhavcopy fetching | `backend/bhavcopy_fetch.py` (`python -m backend.bhavcopy_fetch selftest`) |
+| Inspect/tune file retention & archive rules | `backend/data_archive.py` (`python -m backend.data_archive describe`) |
+| Change data source / Yahoo throttling & delisted cache | `backend/fetch.py`, `backend/yahoo.py`, `backend/yf_session.py` |
+| Change signal computation | `backend/indicators.py`, `backend/volume_signals.py` |
+| Tune hard-reject / distribution-veto conditions | `backend/stages/hard_rejects.py`, `backend/stages/lt_distribution_veto.py`, `backend/stages/distribution_veto.py` |
+| Tune stage weights, `τ`, or `distribution_veto_mode` | `config/stage_weights.json` (ratcheted by `scripts/tune_weights.py`) |
+| Tune sequential 5-filter BUY-readiness verdict | `backend/buy_readiness.py` (`STOCKYA_BUY_READINESS`) |
+| Tune Section 2 tiled dashboard / pullback setups | `backend/section2_dashboard.py`, `backend/pullback_setups.py`, `frontend/src/components/Section2Dashboard.tsx` |
+| Restore hidden UI tabs (Positions / Price Trend / Backtest / Data Health) | `frontend/src/App.tsx`, `frontend/src/pages/PicksPage.tsx` |
+| Change max daily picks or NOT ANALYZED / re-sweep logic | `backend/orchestrator.py` |
+| Change entry/target/stop % or sizing | `backend/position_sizer.py`, `backend/stages/hypothesis.py` |
 | Add a new stage | New file `backend/stages/xyz.py` → add to `backend/stages/__init__.py:PER_TICKER_CHAIN` |
 | Read pick data | `data/picks_<date>.json` |
 | Read stage traces (RL features) | `data/traces/run_<date>_<ticker>.jsonl` |

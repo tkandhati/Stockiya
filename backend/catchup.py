@@ -76,15 +76,28 @@ def _file_schema_version(path: Path) -> int:
         return 0
 
 
-def list_missing_trading_days(today: Optional[date] = None, max_lookback: int = 30) -> list[date]:
+def _default_catchup_max_days() -> int:
+    """Cap startup backfill days (default 1 = today only, prevents multi-hour
+    startup backfill storms when the app hasn't been opened for weeks).
+    Raise via STOCKYA_CATCHUP_MAX_DAYS=5..30 if you want historical catch-up.
+    """
+    import os as _os
+    try:
+        return max(1, int(float(_os.environ.get("STOCKYA_CATCHUP_MAX_DAYS", "1"))))
+    except (TypeError, ValueError):
+        return 1
+
+
+def list_missing_trading_days(today: Optional[date] = None, max_lookback: Optional[int] = None) -> list[date]:
     """All trading days between the last picks file on disk and `today`
     that have no corresponding `picks_<date>.json` — OR whose file is from a
     superseded schema version (forces regeneration after code upgrades).
 
-    `max_lookback` caps how far back we'll backfill (default 30 trading days
-    of catch-up — enough for a month-long gap, prevents the first run on a
-    new install from scanning a year of history).
+    `max_lookback` caps how far back we'll backfill (default from
+    ``STOCKYA_CATCHUP_MAX_DAYS``, 1 = today only so startup is fast).
     """
+    if max_lookback is None:
+        max_lookback = _default_catchup_max_days()
     from backend.stages.render import PICKS_SCHEMA_VERSION
 
     today = today or _ist_today()
@@ -176,14 +189,26 @@ def _run_nightly() -> dict:
 
 
 def _run_nightly_for(d: date) -> dict:
-    """Run the orchestrator for a specific past date (backfill).
+    """Run the orchestrator for a specific date (backfill or today).
 
-    Skips the NSE deal download (which is always 'today') because historical
-    deal data may already be cached and re-fetching adds nothing.
+    When DATA_SOURCE=bhavcopy, wraps the run in ``bhavcopy_fetch.offline_session``
+    so startup catch-up populates the rolling OHLCV cache before scanning.
     """
+    import os as _os
     log.info("Backfilling pipeline for %s...", d.isoformat())
     from backend.orchestrator import run_universe
-    return run_universe(today_iso=d.isoformat())
+    from backend.run_logger import daily_run_log
+    use_bhavcopy = (
+        _os.environ.get("DEMO_MODE", "0") != "1"
+        and _os.environ.get("DATA_SOURCE", "bhavcopy").lower() == "bhavcopy"
+        and _os.environ.get("STOCKYA_BHAVCOPY_AUTO", "1").strip().lower() not in ("0", "false", "no", "off", "")
+    )
+    with daily_run_log(d.isoformat(), fresh=True):
+        if use_bhavcopy:
+            from backend.bhavcopy_fetch import offline_session
+            with offline_session(d.isoformat()):
+                return run_universe(today_iso=d.isoformat())
+        return run_universe(today_iso=d.isoformat())
 
 
 def _run_weekly() -> dict:

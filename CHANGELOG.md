@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-11-26 — v4 Bounded-Profile Architecture (350 stocks, 1 file/stock, 30-day demand, daily run logs, 3-hour runtime fix)
+
+Owner ask: fix the ~3-hour load time, build a daily volume-only profile for 350 stocks with bounded disk usage (1 file per stock + compact dated summary + archive/purge), digest & trash historical per-day traces, focus on 30-day forward demand, and write one clear daily refresh log showing completed vs remaining steps.
+
+### 1. Speed & concurrency fixes (3h → ~15–30s daily incremental on bhavcopy)
+- **Single-flight lock + 10-min pre-16:00 cooldown** (`middleware/picks.py`): `_GEN_LOCK` stops overlapping `/api/picks` requests from stacking duplicate scans.
+- **Startup catchup capped** (`backend/catchup.py`): `STOCKYA_CATCHUP_MAX_DAYS=1` (today only, stopping 30-day startup backfill storms) and wrapped in `bhavcopy_fetch.offline_session` when `DATA_SOURCE=bhavcopy`.
+- **Vectorized bhavcopy pivot** (`backend/bhavcopy_fetch.py`): replaced `df.iterrows()` in `pivot_and_merge` and `_emit_mto`, and short-circuited `pivot_and_merge` when 0 new raw files were downloaded.
+- **Top-350 universe cap** (`backend/universe.py`): `STOCKYA_UNIVERSE_LIMIT=350` (top 350 from `config/universe_custom.txt`; `0` = unlimited).
+
+### 2. Per-stock rolling profile (`backend/stock_profile.py` → `data/profiles/<SYMBOL>.jsonl`)
+- Replaces the 450-files/day `data/traces/run_<date>_<ticker>.jsonl` explosion (`STOCKYA_LEGACY_PER_DAY_TRACES=0` by default in `backend/pipeline.py`).
+- **One file per stock (~350 files total, flat forever)**, capped at `STOCKYA_PROFILE_KEEP_DAYS=90` trading days (~12 MB total).
+- Computes pure volume-only 30-day demand signals (`accum_streak`, `accum_days_15`, `score_trend_5d`, `demand_30d_score` 0–100) from each stock's rolling history.
+- CLI `python -m backend.stock_profile migrate-legacy --trash` extracts valid historical rows from old `data/traces/run_*.jsonl` files, skips truncated traces, and deletes the old files (never touches `outcomes.jsonl`).
+
+### 3. Daily summary, T+30 outcomes, daily progress log & bounded retention
+- **Daily summary** (`backend/run_summary.py`): `data/summaries/summary_<date>.md` now includes a top-10 **30-day high-demand accumulation watch** table from the 350 rolling profiles.
+- **T+30 outcome horizon** (`backend/stages/outcome.py`): `HORIZONS_DAYS = [30, 90, 180]`.
+- **Daily refresh log** (`backend/run_logger.py`, wired in `middleware/picks.py`, `backend/catchup.py`, `backend/orchestrator.py`): writes `data/logs/run_<YYYY-MM-DD>.log` (one file per day, overwritten cleanly on refresh) with 7-step completed/remaining progress and per-50-stock scan updates; rotating server log at `data/logs/middleware.log` (5 MB × 2).
+- **Retention & purge** (`backend/data_archive.py`, runs at Phase 8 of every run): erases `bhavcopy_raw`, prunes `legacy_traces` > 7d, prunes `run_logs` > 14d, prunes `MTO_*.DAT` > 45d, archives `summaries` > 30d (purges > 120d), archives `picks` > 60d (purges > 180d).
+
 ## 2026-10-15 — Explicit "NOT ANALYZED" roll-up log + owner-populated 450-name universe
 
 Owner asks: *"try one time; if the error is not found, log it and continue, and

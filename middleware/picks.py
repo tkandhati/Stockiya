@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 
 from backend.day_freshness import should_serve_cache
 from backend.orchestrator import run_universe
@@ -28,6 +30,14 @@ from .picks_cache import delete_picks, ist_today_iso, read_picks, write_picks
 from .schemas import PicksResponse
 
 log = logging.getLogger("picks")
+
+# Single-flight lock: prevents concurrent /api/picks requests (e.g., page
+# reloads or React Query retries before 16:00 IST) from stacking overlapping
+# full-universe scans on top of each other.
+_GEN_LOCK = threading.Lock()
+_LAST_GEN_MONO: float = 0.0
+_LAST_GEN_DATE: str = ""
+_MIN_REGEN_COOLDOWN_S: float = 600.0  # 10 min pre-16:00 reuse window
 
 
 def _offline_bhavcopy_auto() -> bool:
@@ -49,41 +59,42 @@ def _offline_bhavcopy_auto() -> bool:
 def generate_picks(force: bool = False) -> PicksResponse:
     """Run the pipeline and persist results. Returns the validated DTO.
 
-    Only writes `picks_<today>.json` when the pipeline actually ran for
-    today. On a non-trading day the orchestrator returns the previous
-    active day's picks unchanged — writing that back under today's key
-    would obscure the source date and pollute the historical archive.
-
-    `force=True` (the Refresh button) first DELETES today's file so this is a
-    clean delete-and-recreate rather than an in-place overwrite.
+    Serialized via ``_GEN_LOCK`` so overlapping HTTP requests share one run
+    instead of stacking duplicate 350-stock scans.
     """
+    global _LAST_GEN_MONO, _LAST_GEN_DATE
     today = ist_today_iso()
-    if force and delete_picks(today):
-        log.info("Refresh: deleted existing picks file for %s", today)
-    log.info("Running orchestrator for %s", today)
-    # OFFLINE DATA SOURCE (owner ask, 2026-10-02): when DATA_SOURCE=bhavcopy, a
-    # run is a turn-key download -> analyze -> erase cycle. The session downloads
-    # only the trading days missing since the last run, pivots them into the
-    # per-symbol OHLCV cache the pipeline reads, and erases the bulky raw NSE
-    # dumps afterwards (and the per-symbol cache too under STOCKYA_BHAVCOPY_WIPE=1).
-    # Zero per-ticker Yahoo calls on this path = no rate limiting. The session
-    # never raises, so yahoo/demo runs and a missing/unreachable NSE just fall
-    # through to the normal pipeline behaviour. Reversible: STOCKYA_BHAVCOPY_AUTO=0.
-    if _offline_bhavcopy_auto():
-        from backend.bhavcopy_fetch import offline_session
-        with offline_session(today):
-            response = run_universe(today_iso=today)
-    else:
-        response = run_universe(today_iso=today)
-    if response.get("date") == today:
-        write_picks(today, response)
-    else:
-        log.info(
-            "Non-trading day: preserving previous picks file (%s); "
-            "not writing under today's key (%s).",
-            response.get("date"), today,
-        )
-    return PicksResponse(**response)
+    with _GEN_LOCK:
+        # If another request JUST completed a run for today while we waited on
+        # the lock, reuse its persisted file instead of re-running immediately.
+        if not force and _LAST_GEN_DATE == today and (time.monotonic() - _LAST_GEN_MONO) < _MIN_REGEN_COOLDOWN_S:
+            fresh = read_picks(today)
+            if fresh and int(fresh.get("schema_version") or 0) >= PICKS_SCHEMA_VERSION:
+                log.info("Reusing just-generated picks for %s (within %.0fs cooldown)", today, _MIN_REGEN_COOLDOWN_S)
+                return PicksResponse(**fresh)
+
+        if force and delete_picks(today):
+            log.info("Refresh: deleted existing picks file for %s", today)
+        from backend.run_logger import daily_run_log
+        with daily_run_log(today, fresh=True) as log_path:
+            log.info("Running orchestrator for %s (daily log -> %s)", today, log_path)
+            if _offline_bhavcopy_auto():
+                from backend.bhavcopy_fetch import offline_session
+                with offline_session(today):
+                    response = run_universe(today_iso=today)
+            else:
+                response = run_universe(today_iso=today)
+            if response.get("date") == today:
+                write_picks(today, response)
+                _LAST_GEN_DATE = today
+                _LAST_GEN_MONO = time.monotonic()
+            else:
+                log.info(
+                    "Non-trading day: preserving previous picks file (%s); "
+                    "not writing under today's key (%s).",
+                    response.get("date"), today,
+                )
+        return PicksResponse(**response)
 
 
 def get_or_generate_picks() -> PicksResponse:

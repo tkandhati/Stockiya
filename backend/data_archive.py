@@ -116,11 +116,26 @@ def policies() -> list[Policy]:
                _DATA / "deals", "all.csv",
                "STOCKYA_ARCHIVE_DEALS_ALL_DAYS", 30,
                "Normalized deal ledger. Pruned to a rolling month by block_deals.prune_all_csv."),
+        Policy("profiles", "generated", "rolling_rows",
+               _DATA / "profiles", "*.jsonl",
+               "STOCKYA_PROFILE_KEEP_DAYS", 90,
+               "Per-stock rolling volume profile (1 file per ticker, 90 trading days row-wise)."),
+        Policy("legacy_traces", "generated", "rolling_days",
+               _DATA / "traces", "run_*.jsonl",
+               "STOCKYA_ARCHIVE_LEGACY_TRACES_DAYS", 7,
+               "Legacy per-day-per-ticker traces (superseded by data/profiles/). Pruned after N days."),
+        Policy("summaries", "generated", "archive_days",
+               _DATA / "summaries", "summary_*.md",
+               "STOCKYA_ARCHIVE_SUMMARIES_DAYS", 30,
+               "Daily pick/demand markdown summaries. Archived after 30d; archived copies purged after 120d."),
         Policy("picks", "generated", "archive_days",
                _DATA, "picks_*.json",
-               "STOCKYA_ARCHIVE_PICKS_DAYS", 120,
-               "Daily picks output + historical record ('times recommended' reads it). "
-               "Never deleted — moved to data/archive/picks after N days."),
+               "STOCKYA_ARCHIVE_PICKS_DAYS", 60,
+               "Daily picks JSON (Section 2 cohort reads 45-60d). Archived after 60d; archived copies purged after 180d."),
+        Policy("run_logs", "generated", "rolling_days",
+               _DATA / "logs", "run_*.log",
+               "STOCKYA_ARCHIVE_LOGS_DAYS", 14,
+               "Per-day refresh step logs (data/logs/run_<date>.log). Pruned after 14 days."),
     ]
 
 
@@ -188,6 +203,19 @@ def _apply_one(p: Policy, today: date) -> dict:
                         result["archived"] += 1
                     except (OSError, shutil.Error):
                         pass
+            # Also cap archived copies so data/archive/ never grows forever.
+            purge_days = _envi(f"STOCKYA_ARCHIVE_PURGE_{p.category.upper()}_DAYS", p.days() * 3)
+            if purge_days > 0 and dest.exists():
+                purge_cutoff = today - timedelta(days=purge_days)
+                for pat in p.pattern.split(","):
+                    for af in dest.glob(pat.strip()):
+                        ad = _file_date(af.name)
+                        if ad is not None and ad < purge_cutoff:
+                            try:
+                                af.unlink()
+                                result["removed"] += 1
+                            except OSError:
+                                pass
         elif p.rule == "rolling_rows":
             # Window is enforced row-wise at write time. Optionally remove files
             # for symbols no longer in the universe (off by default — safe).

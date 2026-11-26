@@ -193,6 +193,35 @@ def _funnel_block(funnel: dict) -> list[str]:
     return lines
 
 
+def _demand_30d_block(rows: Optional[list[dict]], limit: int = 10) -> list[str]:
+    """Compact table of top stocks building volume accumulation for 30-day demand."""
+    if not rows:
+        return []
+    top = [r for r in rows if (r.get("demand_30d_score") or 0) > 0][:limit]
+    if not top:
+        return []
+    lines = [
+        "## 30-day high-demand accumulation watch (from rolling profiles)",
+        "",
+        "| Symbol | Demand 30d | Streak | 15d Accum | Composite | OBV-30d | Deliv % |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in top:
+        sym = _clean(str(r.get("symbol") or "?"))
+        d30 = r.get("demand_30d_score")
+        st = r.get("accum_streak", 0)
+        a15 = r.get("accum_days_15", 0)
+        comp = r.get("composite")
+        obv30 = r.get("obv_30d")
+        deliv = r.get("delivery_pct")
+        d30_s = f"{d30:.1f}" if isinstance(d30, (int, float)) else "—"
+        comp_s = f"{comp:.2f}" if isinstance(comp, (int, float)) else "—"
+        obv_s = f"{obv30:+.1f}%" if isinstance(obv30, (int, float)) else "—"
+        del_s = f"{deliv:.0f}%" if isinstance(deliv, (int, float)) else "—"
+        lines.append(f"| **{sym}** | {d30_s} | {st}d | {a15}/15 | {comp_s} | {obv_s} | {del_s} |")
+    return lines
+
+
 def build_summary_md(
     *,
     date: str,
@@ -201,8 +230,9 @@ def build_summary_md(
     funnel: dict,
     picks: list[dict],
     closest: Optional[dict] = None,
+    top_demand_30d: Optional[list[dict]] = None,
 ) -> str:
-    """Build the ~1–2 KB markdown summary. Pure and deterministic."""
+    """Build the ~1–3 KB markdown summary. Pure and deterministic."""
     regime = regime or {}
     regime_on = regime.get("passed")
     regime_txt = regime.get("summary") or (
@@ -233,6 +263,11 @@ def build_summary_md(
             "Nothing cleared the composite threshold — capital preserved for "
             "the next real signal."
         )
+
+    demand_lines = _demand_30d_block(top_demand_30d)
+    if demand_lines:
+        lines.append("")
+        lines.extend(demand_lines)
 
     near = _near_misses(closest)
     if near:
@@ -268,6 +303,7 @@ def summarize_live(
     tau: Optional[float],
     closest: Optional[dict] = None,
     data_health: Optional[dict] = None,
+    top_demand_30d: Optional[list[dict]] = None,
 ) -> Path:
     """Called by the orchestrator with in-scope run objects. Computes the rich
     per-gate funnel from ``results`` and writes the file. Best-effort: the
@@ -303,6 +339,7 @@ def summarize_live(
         funnel=funnel,
         picks=visible_picks,
         closest=closest,
+        top_demand_30d=top_demand_30d,
     )
     return write_summary(today_iso, md)
 
