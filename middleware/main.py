@@ -34,9 +34,10 @@ from backend.yahoo import history_6m, history_ohlcv, snapshot  # noqa: E402
 from backend.positions_view import list_active_positions  # noqa: E402
 
 from .picks import generate_picks, get_or_generate_picks  # noqa: E402
-from .picks_cache import ist_today_iso, read_picks  # noqa: E402
+from .picks_cache import ist_today_iso, read_picks, write_picks  # noqa: E402
 from .schemas import (  # noqa: E402
     AccumulationDTO,
+    HoldingAddRequest,
     Pick,
     PicksResponse,
     Position,
@@ -289,13 +290,113 @@ def _todays_pick_for(symbol: str) -> Pick | None:
     return None
 
 
+def _load_active_cached_picks() -> tuple[str, Optional[dict]]:
+    """Return ``(effective_day, cached_picks_dict_or_none)`` without triggering a run."""
+    from backend.trading_day import latest_completed_trading_day_iso, load_previous_picks
+
+    raw_today = ist_today_iso()
+    effective_day = latest_completed_trading_day_iso(raw_today)
+    cached = read_picks(effective_day)
+    if cached is None:
+        cached = load_previous_picks(raw_today)
+    target_day = str((cached or {}).get("date") or effective_day)
+    return target_day, cached
+
+
+@app.get("/api/holdings")
+def list_holdings() -> dict:
+    """Return the user's configured invested holdings list and config path."""
+    from backend.my_holdings import holdings_file, load_my_holdings
+
+    return {
+        "symbols": load_my_holdings(),
+        "config_path": str(holdings_file()),
+    }
+
+
+@app.post("/api/holdings")
+def post_holding(req: HoldingAddRequest) -> dict:
+    """Add one ticker to ``config/my_holdings.txt`` and evaluate ONLY that
+    symbol in-place on the cached picks file (zero full-universe re-run)."""
+    from backend.my_holdings import add_holding, evaluate_single_holding
+
+    try:
+        norm, symbols = add_holding(req.symbol)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    target_day, cached = _load_active_cached_picks()
+    row = evaluate_single_holding(norm, target_day, picks_payload=cached)
+
+    updated_rows: list[dict] = []
+    if cached is not None:
+        existing_map = {
+            r["symbol"]: r
+            for r in (cached.get("my_holdings") or [])
+            if isinstance(r, dict) and r.get("symbol")
+        }
+        existing_map[norm] = row
+        for sym in symbols:
+            if sym in existing_map:
+                updated_rows.append(existing_map[sym])
+            else:
+                updated_rows.append(
+                    evaluate_single_holding(sym, target_day, picks_payload=cached)
+                )
+        cached = dict(cached)
+        cached["my_holdings"] = updated_rows
+        write_picks(target_day, cached)
+    else:
+        updated_rows = [row]
+
+    return {
+        "symbol": norm,
+        "symbols": symbols,
+        "row": row,
+        "my_holdings": updated_rows,
+    }
+
+
+@app.delete("/api/holdings/{symbol}")
+def delete_holding(symbol: str) -> dict:
+    """Remove one ticker from ``config/my_holdings.txt`` and drop its row from
+    the cached picks file in-place (zero full-universe re-run)."""
+    from backend.my_holdings import remove_holding
+
+    try:
+        norm, removed, symbols = remove_holding(symbol)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    target_day, cached = _load_active_cached_picks()
+    updated_rows: list[dict] = []
+    if cached is not None:
+        updated_rows = [
+            r
+            for r in (cached.get("my_holdings") or [])
+            if isinstance(r, dict) and r.get("symbol") != norm
+        ]
+        cached = dict(cached)
+        cached["my_holdings"] = updated_rows
+        write_picks(target_day, cached)
+
+    return {
+        "symbol": norm,
+        "removed": removed,
+        "symbols": symbols,
+        "my_holdings": updated_rows,
+    }
+
+
 @app.get("/api/stock/{symbol}", response_model=StockDetail)
 def stock_detail(symbol: str) -> StockDetail:
+    from backend.my_holdings import load_my_holdings
+
     symbol = symbol.upper()
-    if symbol not in VOLUME_UNIVERSE_SET:
+    if symbol not in VOLUME_UNIVERSE_SET and symbol not in set(load_my_holdings()):
         raise HTTPException(
             status_code=404,
-            detail=f"{symbol} not in {VOLUME_UNIVERSE_LABEL} universe",
+            detail=f"{symbol} not in {VOLUME_UNIVERSE_LABEL} universe or My Holdings",
         )
 
     cached = detail_cache.get(symbol)

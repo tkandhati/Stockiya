@@ -54,7 +54,7 @@ from .trading_day import (
     load_previous_picks,
     log_no_fire,
 )
-from .universe import VOLUME_UNIVERSE
+from .universe import VOLUME_UNIVERSE, VOLUME_UNIVERSE_SET
 
 # Stages in canonical order — used for the per-gate breakdown log.
 _GATE_ORDER = ["U", "I", "HR", "ACS", "AC", "LTV", "LT", "CS", "VD", "BR"]
@@ -588,9 +588,31 @@ def run_universe(
             )
 
     # ---- Phase 1: per-ticker pipeline (parallel) ----
-    prog.start(2, "Scan universe (volume-only stages)", f"{len(VOLUME_UNIVERSE)} tickers, {max_workers} workers")
-    log.info("  [Phase 1/4] Running per-ticker chain over %d tickers (%d workers) ...",
-             len(VOLUME_UNIVERSE), max_workers)
+    # Also load the user's invested holdings list (config/my_holdings.txt) so any
+    # out-of-universe holding (e.g. SARDAEN.NS) is fetched ONCE inside this SAME
+    # thread pool — zero second runs and zero pollution of Top-350 BUY selection.
+    from .my_holdings import (
+        evaluate_my_holdings,
+        fetch_extra_holding_data,
+        load_my_holdings,
+    )
+    my_holding_syms = load_my_holdings()
+    extra_holding_syms = [s for s in my_holding_syms if s not in VOLUME_UNIVERSE_SET]
+    extra_holdings_data: dict[str, dict] = {}
+
+    prog.start(
+        2,
+        "Scan universe (volume-only stages)",
+        f"{len(VOLUME_UNIVERSE)} tickers"
+        + (f" + {len(extra_holding_syms)} extra holding(s)" if extra_holding_syms else "")
+        + f", {max_workers} workers",
+    )
+    log.info(
+        "  [Phase 1/4] Running per-ticker chain over %d tickers%s (%d workers) ...",
+        len(VOLUME_UNIVERSE),
+        f" (+ {len(extra_holding_syms)} out-of-universe holding(s))" if extra_holding_syms else "",
+        max_workers,
+    )
     results: list[PipelineResult] = []
     _total_syms = len(VOLUME_UNIVERSE)
     _done_syms = 0
@@ -598,6 +620,10 @@ def run_universe(
         futures = {
             pool.submit(run_pipeline, sym, PER_TICKER_CHAIN, today_iso): sym
             for sym in VOLUME_UNIVERSE
+        }
+        extra_futures = {
+            pool.submit(fetch_extra_holding_data, sym, today_iso): sym
+            for sym in extra_holding_syms
         }
         for fut in as_completed(futures):
             try:
@@ -607,6 +633,16 @@ def run_universe(
             _done_syms += 1
             if _done_syms % 50 == 0 or _done_syms == _total_syms:
                 prog.progress(_done_syms, _total_syms, "stocks")
+        for fut in as_completed(extra_futures):
+            sym = extra_futures[fut]
+            try:
+                extra_holdings_data[sym] = fut.result()
+            except Exception:
+                log.exception("extra holding fetch crashed for %s", sym)
+                extra_holdings_data[sym] = {
+                    "symbol": sym, "ohlcv": None, "snapshot": None,
+                    "error": "fetch_failed", "error_detail": "Unexpected fetch crash",
+                }
 
     # ---- Phase 1.5: dropped-stock re-sweep (live Yahoo only) ----
     # Recover symbols dropped at [I] Ingest because Yahoo rate-limited the first
@@ -614,6 +650,10 @@ def run_universe(
     # (bhavcopy/demo) never 429, so this is scoped to the live Yahoo path.
     if not demo_mode and os.environ.get("DATA_SOURCE", "bhavcopy").lower() == "yahoo":
         results = _resweep_dropped_fetches(results, today_iso)
+        for sym in extra_holding_syms:
+            ex = extra_holdings_data.get(sym) or {}
+            if ex.get("ohlcv") is None:
+                extra_holdings_data[sym] = fetch_extra_holding_data(sym, today_iso)
     prog.done(f"{len(results)}/{_total_syms} tickers processed")
 
     # ---- Data-availability diagnostic ----
@@ -815,7 +855,7 @@ def run_universe(
                 index_close=_idx_close,
                 persist=not demo_mode,
             )
-            # Also attach advisory E2 weekly exit alert onto each Daily Persistent Active BUY
+            # Also attach advisory Stage-4 / E2 weekly exit alert onto each Daily Persistent Active BUY
             if watchlist_snapshot and isinstance(watchlist_snapshot.get("active_buys"), list):
                 _res_by_sym = {r.symbol: r for r in results}
                 for _ab in watchlist_snapshot["active_buys"]:
@@ -828,6 +868,7 @@ def run_universe(
                         )
                         if _e2 is not None:
                             _ab["weekly_exit_alert"] = _e2
+                _wl_mod.refresh_daily_active_buys_summary(watchlist_snapshot)
             _wks = (weekly_snapshot or {}).get("stats") or {}
             log.info(
                 "  [Phase 2/4] Weekly Pilot (wk %s%s): buys=%d (intact=%d, weak=%d, exit=%d) | watch=%d",
@@ -842,6 +883,52 @@ def run_universe(
     except Exception:
         log.exception("  [Phase 2/4] weekly_accumulation pilot failed (continuing cleanly)")
         weekly_snapshot = None
+
+    # Durable append-only board journal (tracks EVERY Daily & Weekly BUY
+    # promotion, simulated next-open fill, and exit with entry-locked cohorts).
+    if not demo_mode and (watchlist_snapshot is not None or weekly_snapshot is not None):
+        try:
+            from .board_journal import record_boards_from_run
+            record_boards_from_run(
+                today_iso=today_iso,
+                daily_snapshot=watchlist_snapshot,
+                weekly_snapshot=weekly_snapshot,
+                results=results,
+            )
+        except Exception:
+            log.exception("  [Phase 2/4] board_journal recording failed (non-fatal)")
+
+    # My Invested Holdings (config/my_holdings.txt) — single-pass evaluation
+    # reusing Phase 1 OHLCV/snapshots + Phase 2 daily/weekly snapshots & index.
+    my_holdings_rows: list[dict] = []
+    try:
+        my_holdings_rows = evaluate_my_holdings(
+            today_iso=today_iso,
+            results=results,
+            extra_holdings_data=extra_holdings_data,
+            daily_snapshot=watchlist_snapshot,
+            weekly_snapshot=weekly_snapshot,
+            index_close=_idx_close,
+            holdings_symbols=my_holding_syms,
+        )
+        if my_holdings_rows:
+            _mh_in = sum(1 for h in my_holdings_rows if h.get("in_universe"))
+            _mh_ext = len(my_holdings_rows) - _mh_in
+            _mh_exit = sum(
+                1 for h in my_holdings_rows
+                if (h.get("weekly_alert") or {}).get("tier") == "exit_alert"
+            )
+            _mh_weak = sum(
+                1 for h in my_holdings_rows
+                if (h.get("weekly_alert") or {}).get("tier") == "weakening"
+            )
+            log.info(
+                "  [Phase 2/4] My Invested Holdings: %d checked (in_universe=%d, extra=%d | weak=%d, exit=%d)",
+                len(my_holdings_rows), _mh_in, _mh_ext, _mh_weak, _mh_exit,
+            )
+    except Exception:
+        log.exception("  [Phase 2/4] evaluate_my_holdings failed (continuing cleanly)")
+        my_holdings_rows = []
 
     if regime_halted:
         # STOCKYA_REGIME_HALT=1 only: opt-in strict mode -> never issue a BUY
@@ -1285,6 +1372,7 @@ def run_universe(
         response["accumulation_watchlist"] = watchlist_snapshot
     if weekly_snapshot is not None:
         response["weekly_accumulation"] = weekly_snapshot
+    response["my_holdings"] = my_holdings_rows
 
     # Section 2 — Pullback Re-Entry Setups on previous picks with persisted
     # interest (see the Phase-4 note above). Additive/optional; absent when empty

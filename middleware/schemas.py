@@ -10,7 +10,7 @@ the picker and reads from `backend/signals/__init__.py`.
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 # --------------------------------------------------------------------------- #
@@ -278,6 +278,13 @@ class PicksResponse(BaseModel):
     # {completed_week_ending, current_week_in_progress, active_buys[], watch[],
     #  recent_exits[], replayed_weeks[], stats{}}. Display/pilot only; never gates daily BUY.
     weekly_accumulation: Optional[dict] = None
+    # User's invested holdings always monitored in the same single pipeline run
+    # (configured in config/my_holdings.txt). Untyped dicts pass through cleanly.
+    my_holdings: Optional[list[dict]] = None
+
+
+class HoldingAddRequest(BaseModel):
+    symbol: str = Field(..., min_length=1, max_length=30)
 
 
 # --------------------------------------------------------------------------- #

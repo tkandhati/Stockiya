@@ -131,7 +131,15 @@ def policies() -> list[Policy]:
         Policy("weekly_accumulation", "generated", "overwrite",
                _DATA, "weekly_accumulation.json",
                "STOCKYA_ARCHIVE_WEEKLY_DAYS", 0,
-               "Parallel Weekly Self-Normalized Accumulation Engine + E2 exit alert pilot state."),
+               "Parallel Weekly Self-Normalized Accumulation Engine + Stage-4 exit alert state."),
+        Policy("board_journal", "generated", "external",
+               _DATA, "board_journal.jsonl",
+               "STOCKYA_ARCHIVE_JOURNAL_DAYS", 0,
+               "Durable append-only Daily + Weekly BUY promotion & exit ledger (kept forever for cohort comparison)."),
+        Policy("applied_corporate_actions", "generated", "overwrite",
+               _DATA, "applied_corporate_actions.json",
+               "STOCKYA_ARCHIVE_CORP_ACTIONS_DAYS", 0,
+               "Idempotent ledger of applied NSE split/bonus adjustment factors."),
         Policy("legacy_traces", "generated", "rolling_days",
                _DATA / "traces", "run_*.jsonl",
                "STOCKYA_ARCHIVE_LEGACY_TRACES_DAYS", 7,
@@ -239,8 +247,13 @@ def _apply_one(p: Policy, today: date) -> dict:
             if _envb("STOCKYA_ARCHIVE_PRUNE_ORPHANS", False) and p.directory.exists():
                 try:
                     from .universe import VOLUME_UNIVERSE
+                    try:
+                        from .my_holdings import merge_universe_with_holdings
+                        kept_syms = merge_universe_with_holdings(VOLUME_UNIVERSE)
+                    except Exception:  # noqa: BLE001
+                        kept_syms = list(VOLUME_UNIVERSE)
                     keep = set()
-                    for s in VOLUME_UNIVERSE:
+                    for s in kept_syms:
                         base = s[:-3] if s.upper().endswith(".NS") else s
                         keep.update({f"{s}.csv", f"{base}.csv"})
                     for f in _iter(p):

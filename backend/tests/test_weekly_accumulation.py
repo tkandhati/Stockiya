@@ -469,13 +469,17 @@ class TestWeeklyAccumulation(unittest.TestCase):
             self.assertEqual(snap4["stats"]["exit_alert_count"], 1)
             self.assertEqual(snap4["active_buys"][0]["alert"]["tier"], "exit_alert")
             self.assertEqual(snap4["active_buys"][0]["exit_alert_week"], "2027-01-15")
+            # Fix #2: exit_alert row must NOT keep SAFE ENTRY badge!
+            self.assertEqual(snap4["active_buys"][0]["entry_status"], "review")
+            alert_week_close = snap4["active_buys"][0]["current_price"]
 
-            # Following week still broken -> archives cleanly to recent_exits!
+            # Following week still broken at a DIFFERENT close (99.0) -> archives cleanly
+            # using Week N's consistent date AND Week N's alert close price (NOT Week N+1's 99.0!)
             more_crash = pd.DataFrame(
                 {
-                    "Open": [101.0] * 5,
-                    "High": [102.0] * 5,
-                    "Low": [98.0] * 5,
+                    "Open": [99.0] * 5,
+                    "High": [100.0] * 5,
+                    "Low": [97.0] * 5,
                     "Close": [99.0] * 5,
                     "Volume": [1_500_000.0] * 5,
                 },
@@ -492,6 +496,79 @@ class TestWeeklyAccumulation(unittest.TestCase):
             self.assertEqual(snap5["stats"]["active_buys_total"], 0)
             self.assertEqual(len(snap5["recent_exits"]), 1)
             self.assertEqual(snap5["recent_exits"][0]["symbol"], "ALPHA.NS")
+            self.assertEqual(snap5["recent_exits"][0]["exit_week"], "2027-01-15")
+            self.assertEqual(snap5["recent_exits"][0]["exit_price"], alert_week_close)
+
+            # Fix #2: Missing/stale Weekly Active BUY must downgrade from SAFE ENTRY -> STALE
+            st_stale = Path(td) / "weekly_stale.json"
+            WA.save_weekly_state({
+                "schema_version": 1,
+                "last_completed_week": "2026-12-18",
+                "active_buys": {
+                    "MISSING.NS": {
+                        "symbol": "MISSING.NS",
+                        "promoted_week": "2026-12-11",
+                        "trigger_price": 100.0,
+                        "current_price": 102.0,
+                        "pct_from_trigger": 2.0,
+                        "weeks_active": 1,
+                        "support_floor": 94.0,
+                        "entry_status": "safe_entry",
+                        "alert": {"tier": "intact"},
+                        "last_week_ending": "2026-12-18",
+                    }
+                },
+                "cooldowns": {},
+                "recent_exits": [],
+            }, st_stale)
+            df_other = _make_weekly_breakout_daily_df(end_date="2026-12-25", breakout_week=False)
+            snap_stale = WA.update_weekly_from_run(
+                today_iso="2026-12-25",
+                results=[_make_pr("OTHER.NS", df_other)],
+                weekly_delivery_lookup={},
+                state_path=st_stale,
+                persist=True,
+            )
+            self.assertEqual(snap_stale["stats"]["safe_entry_count"], 0)
+            self.assertEqual(snap_stale["stats"]["stale_count"], 1)
+            stale_row = [b for b in snap_stale["active_buys"] if b["symbol"] == "MISSING.NS"][0]
+            self.assertEqual(stale_row["entry_status"], "stale")
+            self.assertTrue(stale_row["stale"])
+
+            # Direct classification check for deep drawdown & weakening
+            self.assertEqual(WA.classify_weekly_entry_status(2.0, "intact"), "safe_entry")
+            self.assertEqual(WA.classify_weekly_entry_status(6.0, "intact"), "missed_early_entry")
+            self.assertEqual(WA.classify_weekly_entry_status(-8.0, "intact"), "review")
+            self.assertEqual(WA.classify_weekly_entry_status(1.0, "weakening"), "review")
+            self.assertEqual(WA.classify_weekly_entry_status(1.0, "intact", is_stale=True), "stale")
+
+            # Fix #2: Running on a Friday (2026-12-18) when daily OHLCV only reaches
+            # Thursday (2026-12-17) MUST drop the partial Mon-Thu week and NEVER issue
+            # a Friday SAFE ENTRY BUY from Thursday's bar!
+            df_fri_full = _make_weekly_breakout_daily_df(end_date="2026-12-18", breakout_week=True)
+            df_thu_only = df_fri_full.loc[df_fri_full.index <= pd.Timestamp("2026-12-17")]
+            w_fri_missing, in_prog_fri = WA.to_completed_weeks(df_thu_only, as_of_iso="2026-12-18")
+            self.assertTrue(in_prog_fri)
+            self.assertIsNotNone(w_fri_missing)
+            self.assertEqual(w_fri_missing.index[-1].strftime("%Y-%m-%d"), "2026-12-11")
+
+            st_fri = Path(td) / "weekly_fri_partial.json"
+            snap_fri_partial = WA.update_weekly_from_run(
+                today_iso="2026-12-18",
+                results=[_make_pr("PARTIAL.NS", df_thu_only)],
+                weekly_delivery_lookup={},
+                state_path=st_fri,
+                persist=True,
+            )
+            self.assertTrue(snap_fri_partial["current_week_in_progress"])
+            self.assertEqual(snap_fri_partial["completed_week_ending"], "2026-12-11")
+            self.assertEqual(snap_fri_partial["stats"]["active_buys_total"], 0)
+
+            # Once calendar moves past Friday (e.g. Monday 2026-12-21 after a Friday
+            # NSE holiday), that completed 4-day Mon-Thu holiday week IS retained!
+            w_hol, in_prog_hol = WA.to_completed_weeks(df_thu_only, as_of_iso="2026-12-21")
+            self.assertFalse(in_prog_hol)
+            self.assertEqual(w_hol.index[-1].strftime("%Y-%m-%d"), "2026-12-18")
 
             # Validate Pydantic PicksResponse DTO accepts weekly_accumulation cleanly
             dto = PicksResponse(
@@ -512,6 +589,71 @@ class TestWeeklyAccumulation(unittest.TestCase):
             # Kill switch check
             with patch.dict(os.environ, {"STOCKYA_WEEKLY_ENGINE": "0"}):
                 self.assertFalse(WA.enabled())
+
+    def test_monday_scan_blocks_incomplete_friday_missing_bar_when_universe_traded_friday(self) -> None:
+        """Regression #1: Friday's scan skips a ticker missing Friday's bar.
+        Monday's scan must STILL block that ticker from promoting off Thursday's
+        close when another ticker has valid Friday data (and must still accept
+        a genuine market-wide Friday holiday week)."""
+        with tempfile.TemporaryDirectory() as td:
+            # Ticker A (VALID.NS): complete Mon-Fri ending Fri 2026-12-18 (non-breakout) + Mon 2026-12-21
+            df_valid = _make_weekly_breakout_daily_df(
+                end_date="2026-12-18", breakout_week=False, append_partial_next_week=1
+            )
+            # Ticker B (MISSFRI.NS): breakout week ending Fri 2026-12-18, but DROP Fri 2026-12-18!
+            df_br_full = _make_weekly_breakout_daily_df(end_date="2026-12-18", breakout_week=True)
+            df_miss_fri_thu = df_br_full.loc[df_br_full.index != pd.Timestamp("2026-12-18")]
+            # Also variant where Monday 2026-12-21 arrived, while Friday 2026-12-18 is STILL missing
+            mon_row = df_br_full.iloc[-1:].copy()
+            mon_row.index = pd.DatetimeIndex([pd.Timestamp("2026-12-21")])
+            df_miss_fri_with_mon = pd.concat([df_miss_fri_thu, mon_row])
+
+            st_path = Path(td) / "wk_mon.json"
+            # 1) Friday scan (2026-12-18): VALID has Friday, MISSFRI stops at Thu -> 0 BUYs
+            snap_fri = WA.update_weekly_from_run(
+                today_iso="2026-12-18",
+                results=[_make_pr("VALID.NS", df_valid), _make_pr("MISSFRI.NS", df_miss_fri_thu)],
+                weekly_delivery_lookup={},
+                state_path=st_path,
+                persist=True,
+            )
+            self.assertEqual(snap_fri["completed_week_ending"], "2026-12-18")
+            self.assertEqual(snap_fri["stats"]["active_buys_total"], 0)
+
+            # 2) Monday scan (2026-12-21) with MISSFRI STILL stuck at Thu -> MUST NOT promote!
+            snap_mon1 = WA.update_weekly_from_run(
+                today_iso="2026-12-21",
+                results=[_make_pr("VALID.NS", df_valid), _make_pr("MISSFRI.NS", df_miss_fri_thu)],
+                weekly_delivery_lookup={},
+                state_path=st_path,
+                persist=True,
+            )
+            self.assertEqual(snap_mon1["stats"]["active_buys_total"], 0)
+
+            # 3) Monday scan (2026-12-21) with MISSFRI having Mon 12-21 bar but still missing Fri 12-18 -> MUST NOT promote!
+            snap_mon2 = WA.update_weekly_from_run(
+                today_iso="2026-12-21",
+                results=[_make_pr("VALID.NS", df_valid), _make_pr("MISSFRI.NS", df_miss_fri_with_mon)],
+                weekly_delivery_lookup={},
+                state_path=st_path,
+                persist=True,
+            )
+            self.assertEqual(snap_mon2["stats"]["active_buys_total"], 0)
+
+            # 4) Contrast: genuine Friday NSE holiday (NEITHER ticker has Fri 2026-12-18;
+            #    both have Mon-Thu 4 sessions) -> Monday scan legitimately promotes!
+            df_valid_hol = df_valid.loc[df_valid.index != pd.Timestamp("2026-12-18")]
+            st_hol = Path(td) / "wk_hol.json"
+            snap_hol = WA.update_weekly_from_run(
+                today_iso="2026-12-21",
+                results=[_make_pr("VALID.NS", df_valid_hol), _make_pr("HOLBR.NS", df_miss_fri_thu)],
+                weekly_delivery_lookup={},
+                state_path=st_hol,
+                persist=True,
+            )
+            self.assertEqual(snap_hol["completed_week_ending"], "2026-12-18")
+            self.assertEqual(snap_hol["stats"]["active_buys_total"], 1)
+            self.assertEqual(snap_hol["active_buys"][0]["symbol"], "HOLBR.NS")
 
 
 if __name__ == "__main__":

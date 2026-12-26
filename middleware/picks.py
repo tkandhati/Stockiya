@@ -76,6 +76,54 @@ def _refresh_nse_flow_best_effort() -> None:
         log.debug("NSE bulk/block deals refresh skipped/failed (continuing with cached/OHLCV)")
 
 
+def _sync_cached_my_holdings(cached: dict, effective_day: str) -> dict:
+    """Keep cached ``picks_<date>.json`` aligned with ``config/my_holdings.txt``
+    without re-running the 350-stock universe.
+
+    Fast-path (0 ms): when the cached rows already match the config list in
+    order, returns ``cached`` untouched. Otherwise reuses already-evaluated rows
+    for unchanged holdings, evaluates ONLY newly-added/missing holdings, drops
+    removed holdings, and persists the updated list back to disk.
+    """
+    try:
+        from backend.my_holdings import evaluate_single_holding, load_my_holdings
+    except Exception:
+        return cached
+
+    desired = load_my_holdings()
+    existing_raw = cached.get("my_holdings")
+    if isinstance(existing_raw, list):
+        existing_syms = [r.get("symbol") for r in existing_raw if isinstance(r, dict)]
+        if existing_syms == desired:
+            return cached
+        by_sym = {
+            r["symbol"]: r
+            for r in existing_raw
+            if isinstance(r, dict) and r.get("symbol")
+        }
+    else:
+        by_sym = {}
+
+    target_date = str(cached.get("date") or effective_day)
+    synced_rows: list[dict] = []
+    for sym in desired:
+        if sym in by_sym:
+            synced_rows.append(by_sym[sym])
+        else:
+            synced_rows.append(
+                evaluate_single_holding(sym, target_date, picks_payload=cached)
+            )
+
+    updated = dict(cached)
+    updated["my_holdings"] = synced_rows
+    try:
+        if updated.get("date"):
+            write_picks(str(updated["date"]), updated)
+    except Exception:
+        log.debug("my_holdings cache sync write skipped", exc_info=True)
+    return updated
+
+
 def generate_picks(force: bool = False) -> PicksResponse:
     """Run the pipeline and persist results. Returns the validated DTO.
 
@@ -107,7 +155,7 @@ def generate_picks(force: bool = False) -> PicksResponse:
                     log.info("Reusing just-generated picks for %s (within %.0fs cooldown / post-lock hit)", today, _MIN_REGEN_COOLDOWN_S)
                     _LAST_GEN_DATE = today
                     _LAST_GEN_MONO = time.monotonic()
-                    return PicksResponse(**fresh)
+                    return PicksResponse(**_sync_cached_my_holdings(fresh, today))
 
         if force:
             _refresh_nse_flow_best_effort()
@@ -154,7 +202,7 @@ def get_or_generate_picks() -> PicksResponse:
     pre = classify_pre_pipeline(raw_today)
     if not pre.is_trading_day:
         if cache_valid:
-            return PicksResponse(**cached)
+            return PicksResponse(**_sync_cached_my_holdings(cached, effective_day))
         # Weekend and Friday's picks file doesn't exist yet -> run once for Friday!
         log.info(
             "Weekend (%s %s) with no cached picks for %s — running catch-up scan.",
@@ -163,6 +211,6 @@ def get_or_generate_picks() -> PicksResponse:
         return generate_picks(force=False)
 
     if cache_valid and should_serve_cache():
-        return PicksResponse(**cached)
+        return PicksResponse(**_sync_cached_my_holdings(cached, effective_day))
 
     return generate_picks()

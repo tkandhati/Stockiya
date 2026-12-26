@@ -31,7 +31,9 @@ export function ActiveBuysPanel({
     setExpanded((prev) => ({ ...prev, [sym]: !prev[sym] }))
 
   const safeCount = activeBuys.filter((b) => b.entry_status === 'safe_entry').length
-  const missedCount = activeBuys.length - safeCount
+  const missedCount = activeBuys.filter((b) => b.entry_status === 'missed_early_entry').length
+  const reviewCount = activeBuys.filter((b) => b.entry_status === 'review').length
+  const staleCount = activeBuys.filter((b) => b.entry_status === 'stale').length
 
   if (activeBuys.length === 0) {
     return (
@@ -82,6 +84,16 @@ export function ActiveBuysPanel({
           {missedCount > 0 && (
             <span className="rounded-full bg-amber-100 px-2.5 py-1 text-amber-800">
               {missedCount} missed early
+            </span>
+          )}
+          {reviewCount > 0 && (
+            <span className="rounded-full bg-rose-100 px-2.5 py-1 text-rose-800">
+              {reviewCount} review
+            </span>
+          )}
+          {staleCount > 0 && (
+            <span className="rounded-full bg-slate-200 px-2.5 py-1 text-slate-700">
+              {staleCount} stale
             </span>
           )}
           {replayedDates.length > 0 && (
@@ -142,9 +154,23 @@ export function ActiveBuysPanel({
                       </td>
 
                       <td className="px-3 py-3 text-center">
-                        {isSafe ? (
+                        {row.entry_status === 'safe_entry' ? (
                           <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 font-mono text-[11px] font-bold text-emerald-800">
                             SAFE ENTRY
+                          </span>
+                        ) : row.entry_status === 'review' ? (
+                          <span
+                            className="rounded-full bg-rose-100 px-2.5 py-0.5 font-mono text-[11px] font-bold text-rose-800"
+                            title="Below safe band or warning active — wait for fresh confirmation"
+                          >
+                            REVIEW
+                          </span>
+                        ) : row.entry_status === 'stale' ? (
+                          <span
+                            className="rounded-full bg-slate-200 px-2.5 py-0.5 font-mono text-[11px] font-bold text-slate-700"
+                            title="Missing fresh EOD data on latest scan — status unconfirmed"
+                          >
+                            STALE
                           </span>
                         ) : (
                           <span className="rounded-full bg-amber-100 px-2.5 py-0.5 font-mono text-[11px] font-bold text-amber-900">

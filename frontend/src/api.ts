@@ -2,6 +2,7 @@ import type {
   BacktestRequest,
   BacktestResponse,
   DataHealthReport,
+  HoldingMutationResponse,
   PicksResponse,
   PositionAsOf,
   PositionDatesResponse,
@@ -24,6 +25,20 @@ export function fetchPicks(): Promise<PicksResponse> {
 
 export function refreshPicks(): Promise<PicksResponse> {
   return fetch('/api/picks/refresh', { method: 'POST' }).then(jsonOrThrow<PicksResponse>)
+}
+
+export function addHolding(symbol: string): Promise<HoldingMutationResponse> {
+  return fetch('/api/holdings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ symbol }),
+  }).then(jsonOrThrow<HoldingMutationResponse>)
+}
+
+export function removeHolding(symbol: string): Promise<HoldingMutationResponse> {
+  return fetch(`/api/holdings/${encodeURIComponent(symbol)}`, {
+    method: 'DELETE',
+  }).then(jsonOrThrow<HoldingMutationResponse>)
 }
 
 export function fetchPositions(): Promise<PositionsResponse> {

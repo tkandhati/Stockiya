@@ -3,6 +3,7 @@ import { RefreshCw, Sparkles } from 'lucide-react'
 import { fetchPicks, fmtDateTimeIST, refreshPicks } from '../api'
 import { AccumulationWatchlistPanel } from '../components/AccumulationWatchlistPanel'
 import { ActiveBuysPanel } from '../components/ActiveBuysPanel'
+import { MyHoldingsPanel } from '../components/MyHoldingsPanel'
 import { PickCard } from '../components/PickCard'
 import { RegimeBanner } from '../components/RegimeBanner'
 import { WeeklyAccumulationPanel } from '../components/WeeklyAccumulationPanel'
@@ -103,6 +104,9 @@ export function PicksPage() {
             )}
           </section>
         )}
+
+        {/* User's invested holdings — always at the very bottom (config/my_holdings.txt) */}
+        {data && <MyHoldingsPanel holdings={data.my_holdings ?? []} />}
       </main>
     </div>
   )

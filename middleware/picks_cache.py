@@ -41,9 +41,10 @@ def read_picks(date_iso: str) -> Optional[dict]:
 
 
 def write_picks(date_iso: str, payload: dict) -> None:
-    _picks_path(date_iso).write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    p = _picks_path(date_iso)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
 
 
 def delete_picks(date_iso: str) -> bool:

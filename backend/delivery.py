@@ -503,19 +503,30 @@ def delivery_streak(symbol: str, *, min_pct: float = STREAK_MIN_PCT) -> int:
     )
 
 
-def all_advisories() -> dict[str, dict]:
-    """Batch: {'SYM.NS': advisory} for EVERY symbol present, in ONE corpus load.
+def load_delivery_corpus() -> list[tuple[str, dict[str, dict]]]:
+    """Load and parse every delivery file on disk ONCE, ascending by ISO date.
 
-    Parses each delivery file once (not once-per-symbol) — the presentation
-    layer needs advisories across many symbols and per-symbol reads would parse
-    every file N times. Keys use the universe's `.NS` suffix so callers match
-    the rest of the system. Empty dict when no files are on disk.
+    Reused across multi-day replay so point-in-time `as_of` lookups do zero
+    repeated disk I/O.
     """
-    series_by_sym: dict[str, list[tuple[str, float]]] = {}
-    for d, p in _all_files():          # ascending by date
+    corpus: list[tuple[str, dict[str, dict]]] = []
+    for d, p in _all_files():
         try:
             rows = _parse_rows(p.read_text(encoding="utf-8", errors="ignore").splitlines())
         except OSError:
+            continue
+        corpus.append((d, rows))
+    return corpus
+
+
+def advisories_from_corpus(
+    corpus: list[tuple[str, dict[str, dict]]],
+    as_of_iso: Optional[str] = None,
+) -> dict[str, dict]:
+    """Build `{'SYM.NS': advisory}` strictly using dates `<= as_of_iso`."""
+    series_by_sym: dict[str, list[tuple[str, float]]] = {}
+    for d, rows in corpus:
+        if as_of_iso and d > as_of_iso:
             continue
         for sym, row in rows.items():
             series_by_sym.setdefault(sym, []).append((d, row["deliv_pct"]))
@@ -523,6 +534,18 @@ def all_advisories() -> dict[str, dict]:
         f"{sym}.NS": _advisory_from_series(series[-MAX_WIN:])
         for sym, series in series_by_sym.items()
     }
+
+
+def all_advisories(as_of_iso: Optional[str] = None) -> dict[str, dict]:
+    """Batch: {'SYM.NS': advisory} for EVERY symbol present, in ONE corpus load.
+
+    Parses each delivery file once (not once-per-symbol) — the presentation
+    layer needs advisories across many symbols and per-symbol reads would parse
+    every file N times. When `as_of_iso` is supplied, restricts strictly to
+    trade dates `<= as_of_iso` (causal point-in-time replay parity). Keys use
+    the universe's `.NS` suffix so callers match the rest of the system.
+    """
+    return advisories_from_corpus(load_delivery_corpus(), as_of_iso=as_of_iso)
 
 
 def latest_market_pcts() -> list[float]:

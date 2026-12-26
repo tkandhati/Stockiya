@@ -197,6 +197,7 @@ def download_days(days: list[_date]) -> dict:
     max_consec = max(1, _envi("STOCKYA_BHAVCOPY_MAX_CONSEC_FAIL", 4))
     _raw_dir().mkdir(parents=True, exist_ok=True)
     got = holiday = fail = have = 0
+    holiday_dates: set[str] = set()
     consec_fail = 0
     aborted = False
     for i, d in enumerate(days):
@@ -228,11 +229,13 @@ def download_days(days: list[_date]) -> dict:
         consec_fail = 0
         if body is None:
             holiday += 1
+            holiday_dates.add(d.isoformat())
         else:
             out.write_bytes(body)
             got += 1
         time.sleep(sleep_s)
     summary = {"downloaded": got, "already": have, "holidays": holiday,
+               "holiday_dates": sorted(holiday_dates),
                "failed": fail, "aborted": aborted}
     log.info("bhavcopy: download %s", summary)
     return summary
@@ -345,7 +348,13 @@ def latest_cached_date(symbols: list[str]) -> Optional[_date]:
     return latest
 
 
-def pivot_and_merge(symbols: list[str], window_start: _date, today: _date) -> dict:
+def pivot_and_merge(
+    symbols: list[str],
+    window_start: _date,
+    today: _date,
+    *,
+    verified_holidays: Optional[set[str]] = None,
+) -> dict:
     """Pivot every cached raw daily file into per-symbol OHLCV + delivery CSVs,
     MERGING with any existing rows and PRUNING to [window_start, today].
 
@@ -358,12 +367,14 @@ def pivot_and_merge(symbols: list[str], window_start: _date, today: _date) -> di
     key_to_out = {k: out for k, out in pairs}
 
     new_rows: dict[str, list[dict]] = {k: [] for k in keys}
+    observed_sessions: set[str] = set()
     files_read = 0
     for d in _weekdays(window_start, today):
         p = _raw_path(d)
         if not p.exists():
             continue
         files_read += 1
+        observed_sessions.add(d.isoformat())
         try:
             df = _read_raw(p)
         except Exception:  # noqa: BLE001
@@ -377,6 +388,7 @@ def pivot_and_merge(symbols: list[str], window_start: _date, today: _date) -> di
             continue
         _emit_mto(d, sub)  # generated daily delivery file for the app-wide reader
         iso_d = d.isoformat()
+        prev_closes = pd.to_numeric(sub.get("PREV_CLOSE"), errors="coerce")
         opens = pd.to_numeric(sub.get("OPEN_PRICE"), errors="coerce")
         highs = pd.to_numeric(sub.get("HIGH_PRICE"), errors="coerce")
         lows = pd.to_numeric(sub.get("LOW_PRICE"), errors="coerce")
@@ -384,11 +396,11 @@ def pivot_and_merge(symbols: list[str], window_start: _date, today: _date) -> di
         vols = pd.to_numeric(sub.get("TTL_TRD_QNTY"), errors="coerce")
         dqs = pd.to_numeric(sub.get("DELIV_QTY"), errors="coerce")
         dps = pd.to_numeric(sub.get("DELIV_PER"), errors="coerce")
-        for sym, o, h, l, c, v, dq, dp in zip(
-            sub["SYMBOL"], opens, highs, lows, closes, vols, dqs, dps
+        for sym, pc, o, h, l, c, v, dq, dp in zip(
+            sub["SYMBOL"], prev_closes, opens, highs, lows, closes, vols, dqs, dps
         ):
             new_rows[sym].append({
-                "Date": iso_d, "Open": o, "High": h, "Low": l,
+                "Date": iso_d, "PrevClose": pc, "Open": o, "High": h, "Low": l,
                 "Close": c, "Volume": v, "DeliveryQty": dq, "DeliveryPct": dp,
             })
 
@@ -403,20 +415,53 @@ def pivot_and_merge(symbols: list[str], window_start: _date, today: _date) -> di
     deliv_root.mkdir(parents=True, exist_ok=True)
     ws = pd.Timestamp(window_start)
 
+    from . import corporate_actions as _ca
+    split_adj_on = _ca.enabled()
+    applied_actions = _ca.load_applied_actions() if split_adj_on else {}
+    all_new_actions: list[dict] = []
+
+    # Preload existing CSVs so we can collect all market trading sessions
+    # observed across the universe (prevents false splits when a single symbol
+    # missed a day that the rest of the market traded).
+    existing_by_key: dict[str, pd.DataFrame] = {}
+    for key in new_rows:
+        out_name = key_to_out[key]
+        ex_df = _read_existing_ohlcv(ohlcv_root / f"{out_name}.csv")
+        existing_by_key[key] = ex_df
+        if split_adj_on and not ex_df.empty and "Date" in ex_df.columns:
+            for d_str in ex_df["Date"].astype(str).tail(60):
+                d_iso = d_str[:10]
+                if len(d_iso) == 10 and d_iso[4] == "-":
+                    observed_sessions.add(d_iso)
+
     written = pruned = empty = 0
     for key, recs in new_rows.items():
         out_name = key_to_out[key]
         ohlcv_path = ohlcv_root / f"{out_name}.csv"
-        existing = _read_existing_ohlcv(ohlcv_path)
+        existing = existing_by_key[key]
         fresh = pd.DataFrame(recs) if recs else pd.DataFrame(columns=existing.columns)
 
-        combined = pd.concat([existing, fresh], ignore_index=True, sort=False)
+        if split_adj_on:
+            combined, detected = _ca.detect_and_adjust_merged_df(
+                out_name,
+                existing,
+                fresh,
+                applied_actions,
+                verified_sessions=observed_sessions,
+                verified_holidays=verified_holidays,
+            )
+            if detected:
+                all_new_actions.extend(detected)
+        else:
+            combined = pd.concat([existing, fresh], ignore_index=True, sort=False)
+            if not combined.empty and "Date" in combined.columns:
+                combined["Date"] = pd.to_datetime(combined["Date"], errors="coerce")
+                combined = combined.dropna(subset=["Date", "Open", "High", "Low", "Close", "Volume"])
+                combined = combined.sort_values("Date").drop_duplicates(subset=["Date"], keep="last")
+
         if combined.empty or "Date" not in combined.columns:
             empty += 1
             continue
-        combined["Date"] = pd.to_datetime(combined["Date"], errors="coerce")
-        combined = combined.dropna(subset=["Date", "Open", "High", "Low", "Close", "Volume"])
-        combined = combined.sort_values("Date").drop_duplicates(subset=["Date"], keep="last")
         before = len(combined)
         combined = combined[combined["Date"] >= ws]  # rolling-window prune
         pruned += before - len(combined)
@@ -437,8 +482,16 @@ def pivot_and_merge(symbols: list[str], window_start: _date, today: _date) -> di
             if not deliv.empty:
                 deliv.to_csv(deliv_root / f"{out_name}.csv", index=False)
 
+    if split_adj_on and all_new_actions:
+        try:
+            _ca.rescale_persisted_states(all_new_actions)
+            _ca.save_applied_actions(applied_actions)
+        except Exception:  # noqa: BLE001
+            log.exception("bhavcopy: corporate-action state rescaling failed")
+
     summary = {"files_read": files_read, "symbols_written": written,
-               "rows_pruned": pruned, "symbols_empty": empty}
+               "rows_pruned": pruned, "symbols_empty": empty,
+               "splits_adjusted": len(all_new_actions)}
     log.info("bhavcopy: pivot %s", summary)
     return summary
 
@@ -466,28 +519,99 @@ def _wipe_ohlcv(symbols: list[str]) -> None:
                 pass
 
 
+def _default_symbols() -> list[str]:
+    """Scan universe + user's invested holdings (deduplicated, order-preserving).
+
+    Out-of-universe holdings (e.g. SARDAEN.NS) are pivoted in the exact same
+    single bhavcopy pass so no second run is ever needed.
+    """
+    from .universe import VOLUME_UNIVERSE
+    try:
+        from .my_holdings import merge_universe_with_holdings
+        return merge_universe_with_holdings(VOLUME_UNIVERSE)
+    except Exception:  # noqa: BLE001
+        return list(VOLUME_UNIVERSE)
+
+
+def _holdings_seeded_path() -> Path:
+    return ohlcv_dir() / "_holdings_seeded.json"
+
+
+def _load_seeded_holdings() -> set[str]:
+    import json
+    p = _holdings_seeded_path()
+    if not p.exists():
+        return set()
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        return set(raw) if isinstance(raw, list) else set()
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _save_seeded_holdings(seeded: set[str]) -> None:
+    import json
+    p = _holdings_seeded_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(sorted(seeded), indent=2), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _missing_unseeded_holdings(symbols: list[str]) -> list[str]:
+    """Return configured holdings inside `symbols` that have no OHLCV CSV yet
+    and haven't already been attempted in a full-window backfill."""
+    try:
+        from .my_holdings import load_my_holdings
+        holdings = load_my_holdings()
+    except Exception:  # noqa: BLE001
+        return []
+    if not holdings:
+        return []
+    sym_keys = {_normalize_symbol(s)[0] for s in symbols}
+    root = ohlcv_dir()
+    seeded = _load_seeded_holdings()
+    missing: list[str] = []
+    for h in holdings:
+        key, out_name = _normalize_symbol(h)
+        if key not in sym_keys or out_name in seeded:
+            continue
+        if not (root / f"{out_name}.csv").exists():
+            missing.append(out_name)
+    return missing
+
+
 def ensure_universe_data(today_iso: Optional[str] = None,
                          symbols: Optional[list[str]] = None) -> dict:
     """Make the per-symbol OHLCV cache current for the lookback window.
 
     Downloads only the trading days missing since the last run (full backfill on
-    an empty cache), pivots+merges them into the per-symbol CSVs, prunes to the
+    an empty cache, or one-time backfill when a brand-new out-of-universe holding
+    has no CSV yet), pivots+merges them into the per-symbol CSVs, prunes to the
     rolling window, then ALWAYS erases the raw dumps. Returns a summary dict;
     never raises (a download failure leaves the cache untouched).
     """
     if symbols is None:
-        from .universe import VOLUME_UNIVERSE
-        symbols = list(VOLUME_UNIVERSE)
+        symbols = _default_symbols()
 
     today = _date.fromisoformat(today_iso) if today_iso else _date.today()
     window_start = today - _td(days=lookback_days())
 
     latest = latest_cached_date(symbols)
+    missing_holdings = _missing_unseeded_holdings(symbols)
     # Download from the day AFTER the latest cached bar (incremental), or the
-    # full window on a cold/stale cache.
-    if latest is not None and latest >= window_start:
+    # full window on a cold/stale cache or first-time out-of-universe holding.
+    if latest is not None and latest >= window_start and not missing_holdings:
         dl_start = latest + _td(days=1)
     else:
+        if missing_holdings and latest is not None:
+            log.info(
+                "bhavcopy: one-time window backfill for new holding(s) missing CSV: %s",
+                ", ".join(missing_holdings),
+            )
         dl_start = window_start
     days = list(_weekdays(dl_start, today))
 
@@ -501,8 +625,17 @@ def ensure_universe_data(today_iso: Optional[str] = None,
     try:
         if days:
             dl = download_days(days)
-        piv = pivot_and_merge(symbols, window_start, today)
+        piv = pivot_and_merge(
+            symbols,
+            window_start,
+            today,
+            verified_holidays=set(dl.get("holiday_dates") or []),
+        )
         deals = download_deals()  # bulk/block deals — same offline cycle
+        if missing_holdings and (piv.get("files_read", 0) > 0 or dl.get("downloaded", 0) > 0):
+            seeded = _load_seeded_holdings()
+            seeded.update(missing_holdings)
+            _save_seeded_holdings(seeded)
     finally:
         _erase_raw()  # the bulky raw dumps never persist between runs
     return {"window_start": window_start.isoformat(), "today": today.isoformat(),
@@ -522,8 +655,7 @@ def cleanup_after_run(symbols: Optional[list[str]] = None,
         log.exception("bhavcopy: data_archive.apply failed")
     if _envb("STOCKYA_BHAVCOPY_WIPE", False):
         if symbols is None:
-            from .universe import VOLUME_UNIVERSE
-            symbols = list(VOLUME_UNIVERSE)
+            symbols = _default_symbols()
         _wipe_ohlcv(symbols)
         log.info("bhavcopy: STOCKYA_BHAVCOPY_WIPE=1 — per-symbol OHLCV cache erased.")
 
@@ -540,8 +672,7 @@ class offline_session:
 
     def __enter__(self) -> "offline_session":
         try:
-            from .universe import VOLUME_UNIVERSE
-            self.symbols = list(VOLUME_UNIVERSE)
+            self.symbols = _default_symbols()
         except Exception:  # noqa: BLE001
             self.symbols = None
         try:
@@ -608,9 +739,8 @@ def _main() -> None:
         today = args[1] if len(args) > 1 else None
         print(json.dumps(ensure_universe_data(today), indent=2, default=str))
     elif cmd == "wipe":
-        from .universe import VOLUME_UNIVERSE
         _erase_raw()
-        _wipe_ohlcv(list(VOLUME_UNIVERSE))
+        _wipe_ohlcv(_default_symbols())
         print("erased raw dumps + per-symbol OHLCV/delivery cache")
     else:
         print("usage: python -m backend.bhavcopy_fetch [selftest|ensure [YYYY-MM-DD]|wipe]")

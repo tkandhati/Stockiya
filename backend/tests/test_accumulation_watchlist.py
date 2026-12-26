@@ -540,6 +540,781 @@ class TestStatefulLifecycleAndIntegration(unittest.TestCase):
             self.assertEqual(m_batch.call_count, 1)
             self.assertEqual(m_single.call_count, 0)
 
+    def test_daily_replay_matches_live_on_dv_veto_and_point_in_time_delivery(self) -> None:
+        """Fix #1: Opening after a missed session must enforce [DV] distribution
+        veto and point-in-time weak delivery identically to a live scan."""
+        from backend import delivery as D
+        from backend.pipeline import PipelineContext
+        from backend.stages import distribution_veto as DV
+
+        # 1) Distribution-day cluster blocks BOTH live and replay on signal date
+        df_dv = _make_early_base_df(262, breakout_last_bar=False)
+        # Plant 3 heavy-volume down-close days inside trailing 15 bars before
+        # a clean breakout on bar -2 (signal date), followed by a quiet bar -1 (today)
+        prior_adv20 = float(df_dv["Volume"].iloc[-37:-17].mean())
+        for off in (-8, -6, -4):
+            df_dv.iloc[off, df_dv.columns.get_loc("Close")] = float(df_dv["Close"].iloc[off - 1]) * 0.99
+            df_dv.iloc[off, df_dv.columns.get_loc("Low")] = float(df_dv["Close"].iloc[off]) * 0.995
+            df_dv.iloc[off, df_dv.columns.get_loc("Volume")] = prior_adv20 * 1.4
+        # Make bar -2 (signal_date) a clean breakout bar
+        prior_hi = float(df_dv["High"].iloc[-22:-2].max())
+        df_dv.iloc[-2, df_dv.columns.get_loc("Close")] = prior_hi * 1.02
+        df_dv.iloc[-2, df_dv.columns.get_loc("Low")] = prior_hi * 0.995
+        df_dv.iloc[-2, df_dv.columns.get_loc("High")] = prior_hi * 1.024
+        df_dv.iloc[-2, df_dv.columns.get_loc("Open")] = prior_hi
+        df_dv.iloc[-2, df_dv.columns.get_loc("Volume")] = float(df_dv["Volume"].iloc[-52:-2].mean()) * 2.0
+        # Bar -1 (today) holds quietly
+        df_dv.iloc[-1, df_dv.columns.get_loc("Close")] = prior_hi * 1.02
+        df_dv.iloc[-1, df_dv.columns.get_loc("High")] = prior_hi * 1.025
+        df_dv.iloc[-1, df_dv.columns.get_loc("Low")] = prior_hi * 1.01
+        df_dv.iloc[-1, df_dv.columns.get_loc("Volume")] = prior_adv20 * 0.7
+
+        d_prev = df_dv.index[-3].strftime("%Y-%m-%d")
+        d_sig = df_dv.index[-2].strftime("%Y-%m-%d")
+        d_today = df_dv.index[-1].strftime("%Y-%m-%d")
+
+        # Confirm live [DV] blocks on d_sig
+        ctx = PipelineContext(symbol="DVTEST.NS", trace_id="dv-test", today_iso=d_sig, ohlcv=df_dv.iloc[:-1])
+        dv_res = DV.run(ctx)
+        self.assertFalse(dv_res.passed, "fixture must trip live [DV] dist_day_cluster")
+
+        with tempfile.TemporaryDirectory() as td:
+            st_path = Path(td) / "wl.json"
+            WL.save_state({
+                "schema_version": 2,
+                "last_updated_date": d_prev,
+                "active": {
+                    "DVTEST.NS": {
+                        "symbol": "DVTEST.NS",
+                        "added_date": "2025-11-01",
+                        "added_price": 106.0,
+                        "support_floor": 100.0,
+                        "days_watched": WL.MIN_WATCH_DAYS,
+                        "mf_bad_streak": 0,
+                        "delivery_weak_streak": 0,
+                        "last_seen_date": d_prev,
+                    }
+                },
+                "active_buys": {},
+                "cooldowns": {},
+                "recent_drops": [],
+                "recent_promotions": [],
+                "recent_failed_buys": [],
+            }, st_path)
+            _, snap = WL.update_watchlist_from_run(
+                today_iso=d_today,
+                results=[_pr("DVTEST.NS", df_dv)],
+                delivery_lookup={},
+                state_path=st_path,
+            )
+            self.assertEqual(snap["stats"]["replayed_sessions"], 1)
+            self.assertEqual(snap["stats"]["active_buys_total"], 0)
+
+        # 2) Point-in-time weak delivery on d_sig blocks replay even if d_today has strong delivery!
+        df_clean = _make_early_base_df(261, breakout_last_bar=True)
+        # Append one quiet follow-up day so the breakout day is replayed!
+        next_dt = df_clean.index[-1] + pd.offsets.BDay(1)
+        last_cl = float(df_clean["Close"].iloc[-1])
+        extra = pd.DataFrame(
+            {"Open": [last_cl], "High": [last_cl * 1.005], "Low": [last_cl * 0.995],
+             "Close": [last_cl], "Volume": [800_000.0]},
+            index=[next_dt],
+        )
+        df_2 = pd.concat([df_clean, extra])
+        d_prev2 = df_2.index[-3].strftime("%Y-%m-%d")
+        d_sig2 = df_2.index[-2].strftime("%Y-%m-%d")
+        d_today2 = df_2.index[-1].strftime("%Y-%m-%d")
+
+        with tempfile.TemporaryDirectory() as td:
+            deliv_dir = Path(td) / "delivery"
+            deliv_dir.mkdir()
+            (deliv_dir / f"delivery_{d_sig2}.csv").write_text(
+                "20,1,DELIVBLK,EQ,100000,25000,25.00\n", encoding="utf-8"
+            )
+            (deliv_dir / f"delivery_{d_today2}.csv").write_text(
+                "20,1,DELIVBLK,EQ,100000,72000,72.00\n", encoding="utf-8"
+            )
+            st_path = Path(td) / "wl2.json"
+            WL.save_state({
+                "schema_version": 2,
+                "last_updated_date": d_prev2,
+                "active": {
+                    "DELIVBLK.NS": {
+                        "symbol": "DELIVBLK.NS",
+                        "added_date": "2025-11-01",
+                        "added_price": 106.0,
+                        "support_floor": 100.0,
+                        "days_watched": WL.MIN_WATCH_DAYS,
+                        "mf_bad_streak": 0,
+                        "delivery_weak_streak": 0,
+                        "last_seen_date": d_prev2,
+                    }
+                },
+                "active_buys": {},
+                "cooldowns": {},
+                "recent_drops": [],
+                "recent_promotions": [],
+                "recent_failed_buys": [],
+            }, st_path)
+            with patch.object(D, "_DELIVERY_DIR", deliv_dir):
+                _, snap_deliv = WL.update_watchlist_from_run(
+                    today_iso=d_today2,
+                    results=[_pr("DELIVBLK.NS", df_2)],
+                    state_path=st_path,
+                )
+            self.assertEqual(snap_deliv["stats"]["replayed_sessions"], 1)
+            self.assertEqual(snap_deliv["stats"]["active_buys_total"], 0)
+
+    def test_daily_actionable_badges_downgrade_drawdown_warning_and_stale(self) -> None:
+        """Fix #2: Never stamp green SAFE_ENTRY on deep drawdown (-12%),
+        selling_warning, weekly alert, or missing/stale EOD data."""
+        self.assertEqual(WL.classify_daily_entry_status(2.0, "intact"), "safe_entry")
+        self.assertEqual(WL.classify_daily_entry_status(6.5, "intact"), "missed_early_entry")
+        self.assertEqual(WL.classify_daily_entry_status(-12.0, "intact"), "review")
+        self.assertEqual(WL.classify_daily_entry_status(-12.0, "selling_warning"), "review")
+        self.assertEqual(WL.classify_daily_entry_status(1.0, "selling_warning"), "review")
+        self.assertEqual(WL.classify_daily_entry_status(1.0, "intact", "weakening"), "review")
+        self.assertEqual(WL.classify_daily_entry_status(1.0, "intact", "exit_alert"), "review")
+        self.assertEqual(WL.classify_daily_entry_status(1.0, "intact", is_stale=True), "stale")
+
+        # Stale symbol missing from today's run flips from safe_entry -> stale
+        with tempfile.TemporaryDirectory() as td:
+            st_path = Path(td) / "wl.json"
+            df_fresh = _make_early_base_df(260)
+            WL.save_state({
+                "schema_version": 2,
+                "last_updated_date": "2026-12-23",
+                "active": {},
+                "active_buys": {
+                    "MISSING.NS": {
+                        "symbol": "MISSING.NS",
+                        "promoted_date": "2026-12-10",
+                        "trigger_price": 100.0,
+                        "current_price": 102.0,
+                        "pct_from_trigger": 2.0,
+                        "entry_status": "safe_entry",
+                        "flow_status": "intact",
+                        "support_floor": 95.0,
+                        "days_since_promotion": 8,
+                        "last_seen_date": "2026-12-23",
+                    }
+                },
+                "cooldowns": {},
+                "recent_drops": [],
+                "recent_promotions": [],
+                "recent_failed_buys": [],
+            }, st_path)
+            _, snap = WL.update_watchlist_from_run(
+                today_iso="2026-12-24",
+                results=[_pr("OTHER.NS", df_fresh)],
+                delivery_lookup={},
+                state_path=st_path,
+            )
+            self.assertEqual(snap["stats"]["safe_entry_count"], 0)
+            self.assertEqual(snap["stats"]["stale_count"], 1)
+            self.assertEqual(snap["active_buys"][0]["entry_status"], "stale")
+            self.assertTrue(snap["active_buys"][0]["stale"])
+
+        # Reconcile helper downgrades safe_entry -> review when weekly alert attaches
+        snap_demo = {
+            "active_buys": [{
+                "symbol": "WARN.NS",
+                "pct_from_trigger": 1.5,
+                "flow_status": "intact",
+                "entry_status": "safe_entry",
+                "stale": False,
+                "weekly_exit_alert": {"tier": "weakening"},
+            }],
+            "stats": {},
+        }
+        WL.refresh_daily_active_buys_summary(snap_demo)
+        self.assertEqual(snap_demo["active_buys"][0]["entry_status"], "review")
+        self.assertEqual(snap_demo["stats"]["safe_entry_count"], 0)
+        self.assertEqual(snap_demo["stats"]["review_count"], 1)
+
+    def test_board_journal_records_daily_weekly_overlap_idempotently(self) -> None:
+        """Fix #4: Durable append-only journal captures Daily-only, Weekly-only,
+        and Overlap promotions + exits without duplicating on refresh."""
+        from backend import board_journal as BJ
+
+        daily_snap = {
+            "active_buys": [
+                {"symbol": "DAILYONLY.NS", "promoted_date": "2026-12-20", "trigger_price": 100.0, "support_floor": 92.0, "trigger_kind": "breakout", "watch_score": 78},
+                {"symbol": "BOTH.NS", "promoted_date": "2026-12-19", "trigger_price": 200.0, "support_floor": 185.0, "trigger_kind": "pocket_pivot", "watch_score": 82},
+            ],
+            "promoted_today": [],
+            "recent_promotions": [],
+            "failed_buys_today": [],
+            "recent_failed_buys": [
+                {"symbol": "DAILYONLY.NS", "promoted_date": "2026-11-01", "dropped_date": "2026-12-15", "added_price": 100.0, "drop_price": 115.0, "change_pct": 15.0, "days_watched": 30, "reason": "trend_broken", "reason_label": "Lost 150d MA"},
+            ],
+        }
+        weekly_snap = {
+            "pocket_pivot_enabled": True,
+            "active_buys": [
+                {"symbol": "WEEKLYONLY.NS", "promoted_week": "2026-12-18", "trigger_price": 500.0, "support_floor": 460.0, "score": 75},
+                {"symbol": "BOTH.NS", "promoted_week": "2026-12-18", "trigger_price": 202.0, "support_floor": 184.0, "score": 80},
+            ],
+            "recent_exits": [
+                {"symbol": "WEEKLYONLY.NS", "promoted_week": "2026-09-04", "exit_week": "2026-12-11", "weeks_held": 14, "trigger_price": 400.0, "exit_price": 380.0, "return_pct": -5.0, "reason": "stage4_30w_rollover", "reason_label": "Stage-4"},
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "board_journal.jsonl"
+            n1 = BJ.record_boards_from_run(
+                today_iso="2026-12-25",
+                daily_snapshot=daily_snap,
+                weekly_snapshot=weekly_snap,
+                path=jpath,
+            )
+            self.assertEqual(n1, 6)  # 4 promotes + 2 exits
+            # Idempotent on same-day refresh!
+            n2 = BJ.record_boards_from_run(
+                today_iso="2026-12-25",
+                daily_snapshot=daily_snap,
+                weekly_snapshot=weekly_snap,
+                path=jpath,
+            )
+            self.assertEqual(n2, 0)
+
+            summary = BJ.summarize_journal(jpath)
+            self.assertEqual(summary["total_events"], 6)
+            self.assertEqual(summary["cohorts"]["daily_only"]["promotions"], 1)
+            self.assertEqual(summary["cohorts"]["daily_only"]["exits"], 1)
+            self.assertEqual(summary["cohorts"]["daily_only"]["mean_return_pct"], 15.0)
+            self.assertEqual(summary["cohorts"]["weekly_only"]["promotions"], 1)
+            self.assertEqual(summary["cohorts"]["weekly_only"]["exits"], 1)
+            self.assertEqual(summary["cohorts"]["weekly_only"]["mean_return_pct"], -5.0)
+            self.assertEqual(summary["cohorts"]["overlap"]["promotions"], 2)  # BOTH on daily + weekly
+
+    def test_daily_stale_bar_blocked_from_promoting_before_stale_marking(self) -> None:
+        """Fix #2: A lagging ticker (last bar yesterday while universe is at today,
+        or single ticker whose last bar == prior_updated_date) must NEVER promote
+        yesterday's breakout bar as today's BUY."""
+        df_br = _make_early_base_df(260, breakout_last_bar=True)
+        d_yest = df_br.index[-1].strftime("%Y-%m-%d")
+        d_today_ts = df_br.index[-1] + pd.offsets.BDay(1)
+        d_today = d_today_ts.strftime("%Y-%m-%d")
+
+        # Fresh stock has today's bar; STALE.NS stops at yesterday's breakout bar!
+        df_fresh = pd.concat([
+            df_br,
+            pd.DataFrame(
+                {"Open": [110.0], "High": [111.0], "Low": [109.0], "Close": [110.5], "Volume": [900_000.0]},
+                index=[d_today_ts],
+            ),
+        ])
+
+        with tempfile.TemporaryDirectory() as td:
+            st_path = Path(td) / "wl_multi.json"
+            WL.save_state({
+                "schema_version": 2,
+                "last_updated_date": df_br.index[-2].strftime("%Y-%m-%d"),
+                "active": {
+                    "STALE.NS": {
+                        "symbol": "STALE.NS",
+                        "added_date": "2025-11-01",
+                        "added_price": 106.0,
+                        "support_floor": 100.0,
+                        "days_watched": WL.MIN_WATCH_DAYS,
+                        "mf_bad_streak": 0,
+                        "delivery_weak_streak": 0,
+                        "last_seen_date": df_br.index[-2].strftime("%Y-%m-%d"),
+                    }
+                },
+                "active_buys": {},
+                "cooldowns": {},
+                "recent_drops": [],
+                "recent_promotions": [],
+                "recent_failed_buys": [],
+            }, st_path)
+            # Note: d_yest would replay if last_updated < d_yest; set last_updated == d_yest
+            # so ONLY today's live step runs, with STALE.NS stuck at d_yest!
+            st = WL.load_state(st_path)
+            st["last_updated_date"] = d_yest
+            st["active"]["STALE.NS"]["last_seen_date"] = d_yest
+            WL.save_state(st, st_path)
+
+            promos, snap = WL.update_watchlist_from_run(
+                today_iso=d_today,
+                results=[_pr("STALE.NS", df_br, br_passed=True), _pr("FRESH.NS", df_fresh)],
+                delivery_lookup={},
+                state_path=st_path,
+            )
+            self.assertEqual(promos, [])
+            self.assertEqual(snap["stats"]["active_buys_total"], 0)
+            self.assertEqual(snap["stats"]["promoted_today"], 0)
+            # STALE.NS stays on watchlist at unchanged days_watched (not incremented!)
+            stale_w = [e for e in snap["active"] if e["symbol"] == "STALE.NS"][0]
+            self.assertEqual(stale_w["days_watched"], WL.MIN_WATCH_DAYS)
+
+            # Same-day refresh with ONLY STALE.NS still must NOT promote d_yest!
+            promos_r, snap_r = WL.update_watchlist_from_run(
+                today_iso=d_today,
+                results=[_pr("STALE.NS", df_br, br_passed=True)],
+                delivery_lookup={},
+                state_path=st_path,
+            )
+            self.assertEqual(promos_r, [])
+            self.assertEqual(snap_r["stats"]["active_buys_total"], 0)
+
+            # Clean single-ticker stale run (ONLY STALE.NS, stuck at d_yest == last_updated):
+            # still must NOT promote AND must preserve last_updated_date == d_yest!
+            st_single = Path(td) / "wl_single.json"
+            WL.save_state({
+                "schema_version": 2,
+                "last_updated_date": d_yest,
+                "active": {
+                    "STALE.NS": {
+                        "symbol": "STALE.NS",
+                        "added_date": "2025-11-01",
+                        "added_price": 106.0,
+                        "support_floor": 100.0,
+                        "days_watched": WL.MIN_WATCH_DAYS,
+                        "mf_bad_streak": 0,
+                        "delivery_weak_streak": 0,
+                        "last_seen_date": d_yest,
+                    }
+                },
+                "active_buys": {},
+                "cooldowns": {},
+                "recent_drops": [],
+                "recent_promotions": [],
+                "recent_failed_buys": [],
+            }, st_single)
+            promos_s, snap_s = WL.update_watchlist_from_run(
+                today_iso=d_today,
+                results=[_pr("STALE.NS", df_br, br_passed=True)],
+                delivery_lookup={},
+                state_path=st_single,
+            )
+            self.assertEqual(promos_s, [])
+            self.assertEqual(snap_s["stats"]["active_buys_total"], 0)
+            self.assertEqual(WL.load_state(st_single)["last_updated_date"], d_yest)
+
+    def test_journal_locks_exit_to_entry_cohort_and_records_simulated_fills(self) -> None:
+        """Fix #4: A BUY opened as daily_only whose symbol later appears on Weekly
+        must still log its loss under daily_only (never Overlap), with simulated
+        next-session OPEN fills and 30 bps net returns."""
+        from backend import board_journal as BJ
+
+        idx = pd.to_datetime(["2026-12-10", "2026-12-11", "2026-12-18", "2026-12-23", "2026-12-24"])
+        df_drift = pd.DataFrame(
+            {
+                "Open": [99.0, 102.0, 104.0, 96.0, 95.0],
+                "High": [101.0, 104.0, 106.0, 97.0, 96.0],
+                "Low": [98.0, 101.0, 102.0, 93.0, 94.0],
+                "Close": [100.0, 103.0, 105.0, 94.0, 95.5],
+                "Volume": [1_000_000.0] * 5,
+            },
+            index=idx,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "journal.jsonl"
+            # Step 1 (2026-12-10): DRIFT promotes on Daily ONLY (not on Weekly)
+            BJ.record_boards_from_run(
+                today_iso="2026-12-10",
+                daily_snapshot={
+                    "active_buys": [{
+                        "symbol": "DRIFT.NS", "promoted_date": "2026-12-10",
+                        "trigger_price": 100.0, "support_floor": 95.0, "trigger_kind": "breakout",
+                    }],
+                },
+                weekly_snapshot={"active_buys": [], "recent_exits": []},
+                results=[_pr("DRIFT.NS", df_drift.iloc[:1])],
+                path=jpath,
+            )
+            # Step 2 (2026-12-18): Next-open bar (102.0 on 12-11) landed AND Weekly now also triggers DRIFT
+            BJ.record_boards_from_run(
+                today_iso="2026-12-18",
+                daily_snapshot={
+                    "active_buys": [{
+                        "symbol": "DRIFT.NS", "promoted_date": "2026-12-10",
+                        "trigger_price": 100.0, "support_floor": 95.0, "trigger_kind": "breakout",
+                    }],
+                },
+                weekly_snapshot={
+                    "active_buys": [{
+                        "symbol": "DRIFT.NS", "promoted_week": "2026-12-18",
+                        "trigger_price": 105.0, "support_floor": 99.0, "score": 78,
+                    }],
+                    "recent_exits": [],
+                },
+                results=[_pr("DRIFT.NS", df_drift.iloc[:3])],
+                path=jpath,
+            )
+            # Step 3 (2026-12-24): Daily exits DRIFT on 2026-12-23 at 94.0 (-6.0%) while Weekly is STILL open!
+            # Next-session Open after 2026-12-23 is 95.0 on 2026-12-24.
+            BJ.record_boards_from_run(
+                today_iso="2026-12-24",
+                daily_snapshot={
+                    "active_buys": [],
+                    "failed_buys_today": [{
+                        "symbol": "DRIFT.NS", "promoted_date": "2026-12-10",
+                        "dropped_date": "2026-12-23", "added_price": 100.0,
+                        "drop_price": 94.0, "change_pct": -6.0, "days_watched": 9,
+                        "reason": "failed_breakout", "reason_label": "Failed breakout",
+                    }],
+                },
+                weekly_snapshot={
+                    "active_buys": [{
+                        "symbol": "DRIFT.NS", "promoted_week": "2026-12-18",
+                        "trigger_price": 105.0, "support_floor": 99.0, "score": 78,
+                    }],
+                    "recent_exits": [],
+                },
+                results=[_pr("DRIFT.NS", df_drift)],
+                path=jpath,
+            )
+
+            s = BJ.summarize_journal(jpath)
+            # Daily entry & exit MUST both stay in daily_only (NEVER leaked into overlap!)
+            self.assertEqual(s["cohorts"]["daily_only"]["promotions"], 1)
+            self.assertEqual(s["cohorts"]["daily_only"]["filled"], 1)
+            self.assertEqual(s["cohorts"]["daily_only"]["exits"], 1)
+            self.assertEqual(s["cohorts"]["daily_only"]["mean_return_pct"], -6.0)
+            expected_net = round((95.0 / 102.0 - 1.0) * 100.0 - 0.30, 2)
+            self.assertAlmostEqual(s["cohorts"]["daily_only"]["sim_mean_net_return_pct"], expected_net, places=2)
+            # Overlap has ONLY the Weekly entry (0 exits — Daily's loss NOT attributed here!)
+            self.assertEqual(s["cohorts"]["overlap"]["promotions"], 1)
+            self.assertEqual(s["cohorts"]["overlap"]["exits"], 0)
+
+    def test_bhavcopy_2_for_1_split_adjusts_ohlcv_and_state_preventing_false_exit(self) -> None:
+        """Fix #3: On an NSE 2-for-1 split (PREV_CLOSE halved vs prior Close),
+        bhavcopy pivot scales historical OHLCV + saved Daily/Weekly levels so
+        the Active BUY stays intact (NO false failed_breakout), while a genuine
+        -50% crash (PREV_CLOSE unchanged) is NOT adjusted and still exits."""
+        from datetime import date
+        from backend import bhavcopy_fetch as BF, corporate_actions as CA, weekly_accumulation as WA
+
+        df_pre = _make_early_base_df(260, breakout_last_bar=True)
+        # Re-index cleanly to end on 2026-12-14 (Monday), split ex-date = 2026-12-15 (Tuesday)
+        df_pre.index = pd.bdate_range(end="2026-12-14", periods=len(df_pre))
+        pre_close = float(df_pre["Close"].iloc[-1])
+        pre_vol = int(round(float(df_pre["Volume"].iloc[-1])))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ohlcv_d = root / "ohlcv"
+            deliv_d = root / "delivery"
+            raw_d = root / "raw"
+            ohlcv_d.mkdir()
+            deliv_d.mkdir()
+            raw_d.mkdir()
+            d_state_p = root / "wl.json"
+            w_state_p = root / "wk.json"
+            ca_p = root / "applied_ca.json"
+
+            # Write pre-split OHLCV for SPLITCO.NS and CRASHCO.NS
+            for sym in ("SPLITCO.NS", "CRASHCO.NS"):
+                out_df = df_pre.copy()
+                out_df.insert(0, "Date", out_df.index.strftime("%Y-%m-%d"))
+                out_df["Volume"] = out_df["Volume"].round().astype("int64")
+                out_df.to_csv(ohlcv_d / f"{sym}.csv", index=False)
+
+            # Seed pre-split Active BUYs on BOTH Daily and Weekly boards
+            WL.save_state({
+                "schema_version": 2,
+                "last_updated_date": "2026-12-14",
+                "active": {},
+                "active_buys": {
+                    "SPLITCO.NS": {
+                        "symbol": "SPLITCO.NS", "promoted_date": "2026-12-14",
+                        "trigger_price": round(pre_close, 2), "current_price": round(pre_close, 2),
+                        "support_floor": round(pre_close * 0.94, 2),
+                        "base60_floor": round(pre_close * 0.90, 2),
+                        "days_since_promotion": 0, "mf_bad_streak": 0, "last_seen_date": "2026-12-14",
+                    },
+                    "CRASHCO.NS": {
+                        "symbol": "CRASHCO.NS", "promoted_date": "2026-12-14",
+                        "trigger_price": round(pre_close, 2), "current_price": round(pre_close, 2),
+                        "support_floor": round(pre_close * 0.94, 2),
+                        "base60_floor": round(pre_close * 0.90, 2),
+                        "days_since_promotion": 0, "mf_bad_streak": 0, "last_seen_date": "2026-12-14",
+                    },
+                },
+                "cooldowns": {}, "recent_drops": [], "recent_promotions": [], "recent_failed_buys": [],
+            }, d_state_p)
+            WA.save_weekly_state({
+                "schema_version": 1,
+                "last_completed_week": "2026-12-11",
+                "active_buys": {
+                    "SPLITCO.NS": {
+                        "symbol": "SPLITCO.NS", "promoted_week": "2026-12-11",
+                        "trigger_price": round(pre_close, 2), "current_price": round(pre_close, 2),
+                        "support_floor": round(pre_close * 0.93, 2),
+                        "weeks_active": 1, "last_week_ending": "2026-12-11",
+                    }
+                },
+                "cooldowns": {}, "recent_exits": [],
+            }, w_state_p)
+
+            # NSE bhavcopy on 2026-12-15:
+            # - SPLITCO: 2-for-1 split -> NSE adjusts PREV_CLOSE = pre_close/2; trades up +1% at 0.505*pre_close
+            # - CRASHCO: real -50% crash -> NSE keeps PREV_CLOSE = pre_close; crashes to 0.50*pre_close
+            half = pre_close / 2.0
+            raw_csv = (
+                "SYMBOL, SERIES, DATE1, PREV_CLOSE, OPEN_PRICE, HIGH_PRICE, LOW_PRICE, CLOSE_PRICE, TTL_TRD_QNTY, DELIV_QTY, DELIV_PER\n"
+                f"SPLITCO, EQ, 15-Dec-2026, {half:.4f}, {half*1.005:.4f}, {half*1.02:.4f}, {half*1.00:.4f}, {half*1.01:.4f}, {pre_vol*2}, {pre_vol}, 50.0\n"
+                f"CRASHCO, EQ, 15-Dec-2026, {pre_close:.4f}, {half*1.02:.4f}, {half*1.03:.4f}, {half*0.98:.4f}, {half:.4f}, {pre_vol*2}, {pre_vol}, 50.0\n"
+            )
+            (raw_d / "sec_bhavdata_full_15122026.csv").write_text(raw_csv, encoding="utf-8")
+
+            with patch.object(BF, "ohlcv_dir", return_value=ohlcv_d), \
+                 patch.object(BF, "delivery_dir", return_value=deliv_d), \
+                 patch.object(BF, "_raw_dir", return_value=raw_d), \
+                 patch.object(CA, "APPLIED_ACTIONS_PATH", ca_p), \
+                 patch.object(WL, "WATCHLIST_PATH", d_state_p), \
+                 patch.object(WA, "WEEKLY_STATE_PATH", w_state_p):
+                piv = BF.pivot_and_merge(["SPLITCO.NS", "CRASHCO.NS"], date(2025, 9, 1), date(2026, 12, 15))
+                self.assertEqual(piv["splits_adjusted"], 1)
+                # Idempotent on re-run: zero double scaling!
+                piv2 = BF.pivot_and_merge(["SPLITCO.NS", "CRASHCO.NS"], date(2025, 9, 1), date(2026, 12, 15))
+                self.assertEqual(piv2["splits_adjusted"], 0)
+
+            # Verify SPLITCO saved floors halved on BOTH Daily & Weekly boards; CRASHCO untouched!
+            d_st = WL.load_state(d_state_p)
+            self.assertAlmostEqual(d_st["active_buys"]["SPLITCO.NS"]["trigger_price"], round(half, 2), places=1)
+            self.assertAlmostEqual(d_st["active_buys"]["SPLITCO.NS"]["support_floor"], round(pre_close * 0.94 * 0.5, 2), places=1)
+            self.assertAlmostEqual(d_st["active_buys"]["CRASHCO.NS"]["trigger_price"], round(pre_close, 2), places=1)
+            w_st = WA.load_weekly_state(w_state_p)
+            self.assertAlmostEqual(w_st["active_buys"]["SPLITCO.NS"]["trigger_price"], round(half, 2), places=1)
+
+            # Run Daily engine on 2026-12-15 using the adjusted CSVs:
+            # SPLITCO stays ALIVE (SAFE ENTRY, +1.0%!) while CRASHCO properly exits as failed_breakout!
+            df_split_adj = pd.read_csv(ohlcv_d / "SPLITCO.NS.csv", parse_dates=["Date"], index_col="Date")
+            df_crash_adj = pd.read_csv(ohlcv_d / "CRASHCO.NS.csv", parse_dates=["Date"], index_col="Date")
+            _, snap_post = WL.update_watchlist_from_run(
+                today_iso="2026-12-15",
+                results=[_pr("SPLITCO.NS", df_split_adj), _pr("CRASHCO.NS", df_crash_adj)],
+                delivery_lookup={},
+                state_path=d_state_p,
+            )
+            live_syms = [b["symbol"] for b in snap_post["active_buys"]]
+            self.assertIn("SPLITCO.NS", live_syms)
+            self.assertNotIn("CRASHCO.NS", live_syms)
+            split_row = [b for b in snap_post["active_buys"] if b["symbol"] == "SPLITCO.NS"][0]
+            self.assertEqual(split_row["entry_status"], "safe_entry")
+            self.assertEqual(snap_post["failed_buys_today"][0]["symbol"], "CRASHCO.NS")
+            self.assertEqual(snap_post["failed_buys_today"][0]["reason"], "failed_breakout")
+
+    def test_missing_sessions_data_gap_never_triggers_false_split_adjustment(self) -> None:
+        """Regression #2: A 2-session data gap (Mon Close=100 -> Tue/Wed missing ->
+        Thu PrevClose=81) must NOT rewrite historical Close 100 -> 81 as a fake
+        split. Genuine splits after consecutive sessions or verified NSE holidays
+        still adjust cleanly."""
+        from datetime import date
+        from backend import bhavcopy_fetch as BF, corporate_actions as CA
+
+        # Monday 2026-12-07 close = 100.0; Tue 12-08 & Wed 12-09 missing (2-session gap);
+        # Thu 2026-12-10 arrives with NSE PrevClose = 81.0 (from missing Wed close).
+        existing = pd.DataFrame({
+            "Date": ["2026-12-04", "2026-12-07"],
+            "Open": [99.0, 100.0],
+            "High": [101.0, 101.0],
+            "Low": [98.0, 99.0],
+            "Close": [100.0, 100.0],
+            "Volume": [100_000, 100_000],
+        })
+        fresh_gap = pd.DataFrame({
+            "Date": ["2026-12-10"],
+            "PrevClose": [81.0],
+            "Open": [80.5],
+            "High": [82.0],
+            "Low": [79.5],
+            "Close": [80.5],
+            "Volume": [120_000],
+        })
+        applied: dict = {}
+        combined, detected = CA.detect_and_adjust_merged_df(
+            "GAPCO.NS", existing, fresh_gap, applied,
+        )
+        self.assertEqual(detected, [])
+        self.assertEqual(applied, {})
+        # Historical Monday close MUST remain untouched at 100.0 (NOT rewritten to 81.0!)
+        mon_row = combined[combined["Date"] == pd.Timestamp("2026-12-07")].iloc[0]
+        self.assertAlmostEqual(float(mon_row["Close"]), 100.0, places=4)
+
+        # Also verify end-to-end through bhavcopy_fetch.pivot_and_merge
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ohlcv_d, deliv_d, raw_d = root / "ohlcv", root / "delivery", root / "raw"
+            ohlcv_d.mkdir(); deliv_d.mkdir(); raw_d.mkdir()
+            ca_p = root / "ca.json"
+            existing.to_csv(ohlcv_d / "GAPCO.NS.csv", index=False)
+            (raw_d / "sec_bhavdata_full_10122026.csv").write_text(
+                "SYMBOL, SERIES, DATE1, PREV_CLOSE, OPEN_PRICE, HIGH_PRICE, LOW_PRICE, CLOSE_PRICE, TTL_TRD_QNTY, DELIV_QTY, DELIV_PER\n"
+                "GAPCO, EQ, 10-Dec-2026, 81.0, 80.5, 82.0, 79.5, 80.5, 120000, 60000, 50.0\n",
+                encoding="utf-8",
+            )
+            with patch.object(BF, "ohlcv_dir", return_value=ohlcv_d), \
+                 patch.object(BF, "delivery_dir", return_value=deliv_d), \
+                 patch.object(BF, "_raw_dir", return_value=raw_d), \
+                 patch.object(CA, "APPLIED_ACTIONS_PATH", ca_p):
+                piv = BF.pivot_and_merge(["GAPCO.NS"], date(2026, 1, 1), date(2026, 12, 10))
+                self.assertEqual(piv["splits_adjusted"], 0)
+            after_df = pd.read_csv(ohlcv_d / "GAPCO.NS.csv")
+            mon_after = after_df[after_df["Date"] == "2026-12-07"].iloc[0]
+            self.assertAlmostEqual(float(mon_after["Close"]), 100.0, places=4)
+
+        # Contrast: genuine 2-for-1 split right after a VERIFIED 1-day NSE holiday
+        # (Tue 12-08 Close=100, Wed 12-09 in verified_holidays, Thu 12-10 PrevClose=50)
+        ex_hol = pd.DataFrame({
+            "Date": ["2026-12-08"],
+            "Open": [99.0], "High": [101.0], "Low": [98.0], "Close": [100.0], "Volume": [100_000],
+        })
+        fr_split = pd.DataFrame({
+            "Date": ["2026-12-10"],
+            "PrevClose": [50.0], "Open": [50.5], "High": [51.0], "Low": [49.5], "Close": [50.5], "Volume": [200_000],
+        })
+        applied_hol: dict = {}
+        comb_hol, det_hol = CA.detect_and_adjust_merged_df(
+            "HOLSPLIT.NS", ex_hol, fr_split, applied_hol,
+            verified_holidays={"2026-12-09"},
+        )
+        self.assertEqual(len(det_hol), 1)
+        self.assertAlmostEqual(det_hol[0]["price_factor"], 0.5, places=4)
+        tue_adj = comb_hol[comb_hol["Date"] == pd.Timestamp("2026-12-08")].iloc[0]
+        self.assertAlmostEqual(float(tue_adj["Close"]), 50.0, places=4)
+
+    def test_journal_normalizes_split_basis_and_leaves_exit_fill_pending_until_next_open(self) -> None:
+        """Regression #3:
+        1) Across a 2-for-1 split, journal entry and exit prices must be on the
+           same basis (NOT -50.8% from mixing pre-split entry with post-split exit).
+        2) When an exit fires at EOD before next session's OPEN exists, the exit
+           fill must remain `pending` (NOT locked onto signal_close) and settle
+           cleanly via an `exit_fill` event once the next session opens."""
+        from backend import board_journal as BJ, corporate_actions as CA
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jpath = root / "journal.jsonl"
+            ca_p = root / "applied_ca.json"
+
+            # Step 1 (2026-12-01): SPLITJ promotes at pre-split 1000.0
+            df_d1 = pd.DataFrame(
+                {"Open": [990.0], "High": [1010.0], "Low": [985.0], "Close": [1000.0], "Volume": [100_000.0]},
+                index=pd.to_datetime(["2026-12-01"]),
+            )
+            BJ.record_boards_from_run(
+                today_iso="2026-12-01",
+                daily_snapshot={"active_buys": [{
+                    "symbol": "SPLITJ.NS", "promoted_date": "2026-12-01",
+                    "trigger_price": 1000.0, "support_floor": 950.0, "trigger_kind": "breakout",
+                }]},
+                weekly_snapshot={"active_buys": [], "recent_exits": []},
+                results=[_pr("SPLITJ.NS", df_d1)],
+                path=jpath,
+                applied_actions_path=ca_p,
+            )
+
+            # Step 2 (2026-12-02): Entry fill arrives at pre-split Open = 1000.0
+            df_d2 = pd.DataFrame(
+                {"Open": [990.0, 1000.0], "High": [1010.0, 1020.0], "Low": [985.0, 995.0],
+                 "Close": [1000.0, 1015.0], "Volume": [100_000.0, 110_000.0]},
+                index=pd.to_datetime(["2026-12-01", "2026-12-02"]),
+            )
+            BJ.record_boards_from_run(
+                today_iso="2026-12-02",
+                daily_snapshot={"active_buys": [{
+                    "symbol": "SPLITJ.NS", "promoted_date": "2026-12-01",
+                    "trigger_price": 1000.0, "support_floor": 950.0, "trigger_kind": "breakout",
+                }]},
+                weekly_snapshot={"active_buys": [], "recent_exits": []},
+                results=[_pr("SPLITJ.NS", df_d2)],
+                path=jpath,
+                applied_actions_path=ca_p,
+            )
+
+            # Step 3 (2026-12-10): 2-for-1 split recorded; OHLCV is now on post-split basis!
+            CA.save_applied_actions({
+                "SPLITJ.NS|2026-12-10": {
+                    "symbol": "SPLITJ.NS", "ex_date": "2026-12-10", "price_factor": 0.5,
+                    "source": "nse_bhavcopy_prev_close",
+                }
+            }, ca_p)
+
+            # Step 4 (2026-12-15 EOD): Exit fires at post-split Close = 495.0; next open NOT here yet!
+            # (Simulate post-split OHLCV ending on 2026-12-15, even without pre-split 12-02 row
+            #  to also exercise the applied_corporate_actions fallback normalization!)
+            df_d15_post = pd.DataFrame(
+                {"Open": [502.0, 498.0], "High": [505.0, 500.0], "Low": [498.0, 493.0],
+                 "Close": [500.0, 495.0], "Volume": [200_000.0, 210_000.0]},
+                index=pd.to_datetime(["2026-12-14", "2026-12-15"]),
+            )
+            BJ.record_boards_from_run(
+                today_iso="2026-12-15",
+                daily_snapshot={
+                    "active_buys": [],
+                    "failed_buys_today": [{
+                        "symbol": "SPLITJ.NS", "promoted_date": "2026-12-01",
+                        "dropped_date": "2026-12-15", "added_price": 500.0,
+                        "drop_price": 495.0, "change_pct": -1.0, "days_watched": 10,
+                        "reason": "trend_broken", "reason_label": "Lost 150d MA",
+                    }],
+                },
+                weekly_snapshot={"active_buys": [], "recent_exits": []},
+                results=[_pr("SPLITJ.NS", df_d15_post)],
+                path=jpath,
+                applied_actions_path=ca_p,
+            )
+
+            # Verify exit fill is PENDING (not locked onto signal_close 495.0!)
+            rows_d15 = BJ.read_journal(jpath)
+            ex_row = [r for r in rows_d15 if r["event_type"] == "exit"][0]
+            self.assertEqual(ex_row["sim_exit_basis"], "pending")
+            self.assertIsNone(ex_row["sim_exit_price"])
+            self.assertIsNone(ex_row["sim_net_return_pct"])
+            self.assertAlmostEqual(ex_row["sim_entry_price"], 500.0, places=2)  # normalized 1000 * 0.5!
+            sum_d15 = BJ.summarize_journal(jpath)
+            self.assertEqual(sum_d15["cohorts"]["daily_only"]["exits"], 1)
+            self.assertEqual(sum_d15["cohorts"]["daily_only"]["sim_exits_pending"], 1)
+            self.assertEqual(sum_d15["cohorts"]["daily_only"]["sim_exits_filled"], 0)
+            self.assertIsNone(sum_d15["cohorts"]["daily_only"]["sim_mean_net_return_pct"])
+
+            # Step 5 (2026-12-16): Next-session Open arrives at post-split 505.0!
+            df_d16_post = pd.DataFrame(
+                {"Open": [502.0, 498.0, 505.0], "High": [505.0, 500.0, 510.0],
+                 "Low": [498.0, 493.0, 500.0], "Close": [500.0, 495.0, 508.0],
+                 "Volume": [200_000.0, 210_000.0, 220_000.0]},
+                index=pd.to_datetime(["2026-12-14", "2026-12-15", "2026-12-16"]),
+            )
+            n_added = BJ.record_boards_from_run(
+                today_iso="2026-12-16",
+                daily_snapshot={"active_buys": [], "failed_buys_today": []},
+                weekly_snapshot={"active_buys": [], "recent_exits": []},
+                results=[_pr("SPLITJ.NS", df_d16_post)],
+                path=jpath,
+                applied_actions_path=ca_p,
+            )
+            self.assertEqual(n_added, 1)  # exactly 1 `exit_fill` event!
+            rows_d16 = BJ.read_journal(jpath)
+            ef = [r for r in rows_d16 if r["event_type"] == "exit_fill"][0]
+            self.assertEqual(ef["sim_exit_basis"], "next_open")
+            self.assertEqual(ef["sim_exit_date"], "2026-12-16")
+            self.assertAlmostEqual(ef["sim_entry_price"], 500.0, places=2)
+            self.assertAlmostEqual(ef["sim_exit_price"], 505.0, places=2)
+            # (+1.00% gross - 0.30% cost = +0.70% net — NEVER -50.8%!)
+            self.assertAlmostEqual(ef["sim_net_return_pct"], 0.70, places=2)
+
+            sum_d16 = BJ.summarize_journal(jpath)
+            self.assertEqual(sum_d16["cohorts"]["daily_only"]["sim_exits_filled"], 1)
+            self.assertEqual(sum_d16["cohorts"]["daily_only"]["sim_exits_pending"], 0)
+            self.assertAlmostEqual(sum_d16["cohorts"]["daily_only"]["sim_mean_net_return_pct"], 0.70, places=2)
+
+            # Re-running 2026-12-16 is strictly idempotent (0 new rows)
+            n_again = BJ.record_boards_from_run(
+                today_iso="2026-12-16",
+                daily_snapshot={"active_buys": [], "failed_buys_today": []},
+                weekly_snapshot={"active_buys": [], "recent_exits": []},
+                results=[_pr("SPLITJ.NS", df_d16_post)],
+                path=jpath,
+                applied_actions_path=ca_p,
+            )
+            self.assertEqual(n_again, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

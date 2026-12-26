@@ -33,7 +33,8 @@ import json
 import logging
 import math
 import os
-from datetime import date, datetime
+from collections import Counter
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -78,7 +79,8 @@ MIN_WEEKLY_CLOSE_LOC: float = 0.60         # closes in upper 40% of weekly range
 WATCH_MAX_BELOW_CEIL_PCT: float = -10.0    # weekly watchlist: within 10% below 13w ceiling
 
 # Persistent Weekly Active BUY lifecycle (3-month to 1-year positional horizon)
-WEEKLY_SAFE_BAND_PCT: float = 5.0          # <= +5% vs trigger = safe_entry
+WEEKLY_SAFE_BAND_PCT: float = 5.0          # <= +5% vs trigger upper bound of safe_entry
+WEEKLY_SAFE_LOW_PCT: float = -5.0          # < -5% below trigger downgrades to review
 WEEKLY_MAX_HOLD_WEEKS: int = 52            # track intact Stage-2 positional winners up to 1 year (52w)
 WEEKLY_REVIEW_25_MULT: float = 1.25        # +25% positional milestone (review, not auto-exit)
 WEEKLY_REVIEW_50_MULT: float = 1.50        # +50% multi-bagger milestone (review, not auto-exit)
@@ -164,16 +166,92 @@ def _rd(x: Optional[float], digits: int = 2) -> Optional[float]:
 # Completed-week resampling (never uses an in-progress Mon-Thu partial week!)
 # --------------------------------------------------------------------------- #
 
+def _week_friday(d: date) -> date:
+    """Map any date to its Friday-ending `W-FRI` bucket date."""
+    days_to_fri = (4 - d.weekday()) % 7
+    return d + timedelta(days=days_to_fri)
+
+
+def infer_expected_week_calendar(
+    results: list,
+    as_of_iso: Optional[str] = None,
+) -> tuple[dict[date, date], dict[date, int]]:
+    """Build the universe's expected trading calendar per `W-FRI` week.
+
+    Returns `(expected_week_end_dates, expected_week_sessions)` keyed by Friday
+    week-ending `date`:
+      - `expected_week_end_dates[fri]`: latest valid trading session date in
+        that week across the universe (e.g. Friday normally; Thursday on a
+        Friday NSE holiday).
+      - `expected_week_sessions[fri]`: expected number of trading sessions in
+        that week (e.g. 5 normally; 4 on a 1-holiday week).
+
+    Using the universe calendar prevents an individual ticker missing Friday's
+    bar (or a mid-week session) from being mistaken for a holiday week once
+    Monday arrives.
+    """
+    cutoff = date.fromisoformat(as_of_iso) if as_of_iso else None
+    date_counts: dict[date, Counter] = {}
+    valid_tickers = 0
+
+    for res in results:
+        df = getattr(res, "ohlcv", None)
+        if df is None or getattr(df, "empty", True):
+            continue
+        idx = df.index
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        valid_tickers += 1
+        seen_in_ticker: set[date] = set()
+        # Inspect trailing ~450 sessions (covers >80 weeks)
+        for ts in idx[-450:]:
+            try:
+                d = ts.date()
+            except AttributeError:
+                continue
+            if cutoff is not None and d > cutoff:
+                continue
+            if d in seen_in_ticker:
+                continue
+            seen_in_ticker.add(d)
+            fri = _week_friday(d)
+            c = date_counts.get(fri)
+            if c is None:
+                c = Counter()
+                date_counts[fri] = c
+            c[d] += 1
+
+    # In small universes (<=3 tickers, e.g. targeted tests) any observed session
+    # counts as an expected market day; in full universes require >=10% quorum
+    # so a single noisy/corrupted ticker with a phantom holiday row cannot raise
+    # expected sessions for the other 349 stocks.
+    min_support = 1 if valid_tickers <= 3 else max(2, int(valid_tickers * 0.10))
+
+    expected_end: dict[date, date] = {}
+    expected_sessions: dict[date, int] = {}
+    for fri, counts in date_counts.items():
+        market_days = sorted(d for d, cnt in counts.items() if cnt >= min_support)
+        if market_days:
+            expected_end[fri] = market_days[-1]
+            expected_sessions[fri] = len(market_days)
+    return expected_end, expected_sessions
+
+
 def to_completed_weeks(
     df: Optional[pd.DataFrame],
     as_of_iso: Optional[str] = None,
+    *,
+    expected_week_end_dates: Optional[dict[date, date]] = None,
+    expected_week_sessions: Optional[dict[date, int]] = None,
 ) -> tuple[Optional[pd.DataFrame], bool]:
     """Resample daily OHLCV to completed Friday-ending weeks (`W-FRI`).
 
     Returns `(weekly_df, current_week_in_progress)`.
-    If `as_of_iso` falls on Mon-Thu (weekday < 4), drops the partial current week
-    whose Friday date is strictly after `as_of_iso` so partial 1-4 day volume
-    never distorts weekly percentiles or triggers.
+    Drops any unconfirmed partial current week (Mon-Thu or Friday missing its
+    Friday bar) AND, when `expected_week_end_dates` / `expected_week_sessions`
+    are supplied, drops any trailing week where this ticker missed expected
+    universe trading sessions (e.g. missing Friday's bar even on Monday) and
+    marks interior incomplete weeks via `WeekComplete = False`.
     """
     if df is None or df.empty or len(df) < 160:
         return None, False
@@ -193,6 +271,7 @@ def to_completed_weeks(
             sub = sub.copy()
             sub.index = sub.index.tz_localize(None)
 
+        raw_dates_s = pd.Series(sub.index, index=sub.index)
         w = pd.DataFrame({
             "Open": sub["Open"].astype(float).resample("W-FRI").first(),
             "High": sub["High"].astype(float).resample("W-FRI").max(),
@@ -200,6 +279,7 @@ def to_completed_weeks(
             "Close": sub["Close"].astype(float).resample("W-FRI").last(),
             "Volume": sub["Volume"].astype(float).resample("W-FRI").sum(),
             "Sessions": sub["Close"].resample("W-FRI").count(),
+            "LastBarDate": raw_dates_s.resample("W-FRI").max(),
         }).dropna(subset=["Open", "High", "Low", "Close"])
         w = w[w["Volume"] > 0]
         if w.empty:
@@ -207,11 +287,45 @@ def to_completed_weeks(
 
         in_progress = False
         ref_date = date.fromisoformat(as_of_iso) if as_of_iso else sub.index[-1].date()
+        last_raw_date = sub.index[-1].date()
         last_bucket_fri = w.index[-1].date()
-        # Mon-Thu (weekday 0..3): the W-FRI bucket ending this coming Friday is still partial!
-        if ref_date.weekday() < 4 and last_bucket_fri > ref_date:
+        # Drop any unconfirmed partial current week BEFORE weekly features run:
+        #   - Mon-Thu (`ref_date < last_bucket_fri`): week hasn't ended yet.
+        #   - Friday (`ref_date == last_bucket_fri`) whose daily OHLCV only reaches
+        #     Mon-Thu (`last_raw_date < last_bucket_fri`): Friday EOD bar hasn't
+        #     arrived yet — never emit a Friday BUY from Thursday's close!
+        if last_raw_date < last_bucket_fri and ref_date <= last_bucket_fri:
             w = w.iloc[:-1]
             in_progress = True
+
+        if w.empty:
+            return None, in_progress
+
+        # Validate each bucket against expected universe trading sessions so a
+        # ticker missing Friday's bar (or mid-week bars) cannot sneak through on
+        # Monday disguised as a holiday week when the rest of the market traded.
+        if expected_week_end_dates or expected_week_sessions:
+            complete_flags: list[bool] = []
+            for wk_ts, row in w.iterrows():
+                fri = wk_ts.date()
+                ok = True
+                lb = row["LastBarDate"]
+                lb_d = lb.date() if pd.notna(lb) and hasattr(lb, "date") else None
+                sess = int(row["Sessions"]) if pd.notna(row["Sessions"]) else 0
+                if expected_week_end_dates and fri in expected_week_end_dates:
+                    if lb_d is None or lb_d < expected_week_end_dates[fri]:
+                        ok = False
+                if expected_week_sessions and fri in expected_week_sessions:
+                    if sess < expected_week_sessions[fri]:
+                        ok = False
+                complete_flags.append(ok)
+            w["WeekComplete"] = complete_flags
+
+            # Trim trailing incomplete week(s) BEFORE computing features or advancing state!
+            while not w.empty and not bool(w["WeekComplete"].iloc[-1]):
+                w = w.iloc[:-1]
+        else:
+            w["WeekComplete"] = True
 
         if len(w) < 35:
             return None, in_progress
@@ -757,6 +871,30 @@ def build_weekly_metrics(
     }
 
 
+def classify_weekly_entry_status(
+    pct: float,
+    alert_tier: Optional[str],
+    *,
+    is_stale: bool = False,
+) -> str:
+    """Actionable entry badge for a Persistent Weekly Active BUY.
+
+      - 'stale'              : missing completed bar for latest_completed_week
+      - 'review'             : weakening/exit_alert active OR deep pullback (< -5%)
+      - 'missed_early_entry' : > +5% above trigger (extended — don't chase)
+      - 'safe_entry'         : within [-5%, +5%] of trigger AND Stage-4 intact
+    """
+    if is_stale:
+        return "stale"
+    if alert_tier in ("weakening", "exit_alert"):
+        return "review"
+    if pct > WEEKLY_SAFE_BAND_PCT:
+        return "missed_early_entry"
+    if pct < WEEKLY_SAFE_LOW_PCT:
+        return "review"
+    return "safe_entry"
+
+
 def _compute_weekly_score(row: pd.Series) -> float:
     """0-100 deterministic quality sort score for Weekly Watchlist & BUYs."""
     score = 0.0
@@ -847,6 +985,11 @@ def update_weekly_from_run(
     cooldowns: dict[str, dict] = dict(state.get("cooldowns") or {})
     recent_exits: list[dict] = list(state.get("recent_exits") or [])
 
+    # Build expected universe session calendar per week BEFORE resampling any
+    # ticker so an incomplete 4-day bar (missing Friday when the market traded
+    # Friday) is rejected on Monday too, not mistaken for a holiday week.
+    expected_wk_end, expected_wk_sessions = infer_expected_week_calendar(results, today_iso)
+
     # Precompute completed weekly feature frames per symbol once
     wf_by_sym: dict[str, tuple[PipelineResult, pd.DataFrame]] = {}
     any_in_progress = False
@@ -855,7 +998,12 @@ def update_weekly_from_run(
 
     for res in results:
         df = getattr(res, "ohlcv", None)
-        w, in_prog = to_completed_weeks(df, today_iso)
+        w, in_prog = to_completed_weeks(
+            df,
+            today_iso,
+            expected_week_end_dates=expected_wk_end,
+            expected_week_sessions=expected_wk_sessions,
+        )
         if in_prog:
             any_in_progress = True
         if w is None or len(w) < 35:
@@ -924,6 +1072,9 @@ def update_weekly_from_run(
             if len(wf) < 35 or wf.index[-1].strftime("%Y-%m-%d") != wk_iso:
                 continue
             row = wf.iloc[-1]
+            # Never promote or advance state from an interior incomplete week
+            if "WeekComplete" in row.index and not bool(row["WeekComplete"]):
+                continue
             c = float(row["Close"])
             company = (res.snapshot or {}).get("company") or sym
             sector = (res.snapshot or {}).get("sector") or ""
@@ -947,7 +1098,10 @@ def update_weekly_from_run(
                     b_entry["review_zone_25"] = round(trig_px * WEEKLY_REVIEW_25_MULT, 2)
                 if b_entry.get("review_zone_50") is None and trig_px > 0:
                     b_entry["review_zone_50"] = round(trig_px * WEEKLY_REVIEW_50_MULT, 2)
-                b_entry["entry_status"] = "safe_entry" if pct <= WEEKLY_SAFE_BAND_PCT else "missed_early_entry"
+                b_entry["stale"] = False
+                b_entry["entry_status"] = classify_weekly_entry_status(
+                    pct, alert.get("tier"), is_stale=False,
+                )
                 b_entry["alert"] = alert
                 b_entry["last_week_ending"] = wk_iso
                 b_entry["company"] = company
@@ -956,29 +1110,51 @@ def update_weekly_from_run(
 
                 # Keep RED `exit_alert` visible for 1 full week so the user sees it
                 # on their review and can exit next session; archive on the following
-                # week (or on 52w 1-year positional horizon expiry).
+                # week using the FIRST alert week's consistent date + price + return
+                # (never pairing Week N's date with Week N+1's close price!).
                 if alert["tier"] == "exit_alert":
                     if not b_entry.get("exit_alert_week"):
                         b_entry["exit_alert_week"] = wk_iso
+                        b_entry["exit_alert_price"] = round(c, 2)
+                        b_entry["exit_alert_return_pct"] = round(pct, 1)
+                        b_entry["exit_alert_weeks_held"] = int(b_entry.get("weeks_active") or 1)
+                        b_entry["exit_alert_reason"] = alert.get("reason")
+                        b_entry["exit_alert_reason_label"] = alert.get("reason_label")
                     elif b_entry["exit_alert_week"] < wk_iso:
+                        exit_px = _num(b_entry.get("exit_alert_price"))
+                        if exit_px is None:
+                            exit_px = round(c, 2)
+                        exit_ret = _num(b_entry.get("exit_alert_return_pct"))
+                        if exit_ret is None:
+                            exit_ret = round(((exit_px / trig_px - 1.0) * 100.0) if trig_px > 0 else 0.0, 1)
                         recent_exits.insert(0, {
                             "symbol": sym,
                             "company": company,
                             "sector": sector,
                             "promoted_week": b_entry.get("promoted_week"),
                             "exit_week": b_entry["exit_alert_week"],
-                            "weeks_held": int(b_entry.get("weeks_active") or 1),
+                            "archived_week": wk_iso,
+                            "weeks_held": int(
+                                b_entry.get("exit_alert_weeks_held")
+                                or b_entry.get("weeks_active")
+                                or 1
+                            ),
                             "trigger_price": round(trig_px, 2),
-                            "exit_price": round(c, 2),
-                            "return_pct": round(pct, 1),
-                            "reason": alert.get("reason"),
-                            "reason_label": alert.get("reason_label"),
+                            "exit_price": round(exit_px, 2),
+                            "return_pct": round(exit_ret, 1),
+                            "reason": b_entry.get("exit_alert_reason") or alert.get("reason"),
+                            "reason_label": b_entry.get("exit_alert_reason_label") or alert.get("reason_label"),
                         })
                         active_buys.pop(sym, None)
                         cooldowns[sym] = {"remaining_weeks": 4, "date": wk_iso}
                         continue
                 else:
                     b_entry["exit_alert_week"] = None
+                    b_entry.pop("exit_alert_price", None)
+                    b_entry.pop("exit_alert_return_pct", None)
+                    b_entry.pop("exit_alert_weeks_held", None)
+                    b_entry.pop("exit_alert_reason", None)
+                    b_entry.pop("exit_alert_reason_label", None)
 
                 if int(b_entry.get("weeks_active") or 0) >= WEEKLY_MAX_HOLD_WEEKS:
                     recent_exits.insert(0, {
@@ -1005,6 +1181,7 @@ def update_weekly_from_run(
                 continue
             if check_weekly_buy(row):
                 floor_px = _num(row.get("lo4w_prev")) or (c * 0.90)
+                init_alert = evaluate_weekly_exit_alert(wf, floor_px=floor_px)
                 new_b = {
                     "symbol": sym,
                     "company": company,
@@ -1021,8 +1198,9 @@ def update_weekly_from_run(
                     "review_zone_25": round(c * WEEKLY_REVIEW_25_MULT, 2),
                     "review_zone_30": round(c * 1.30, 2),
                     "review_zone_50": round(c * WEEKLY_REVIEW_50_MULT, 2),
-                    "entry_status": "safe_entry",
-                    "alert": evaluate_weekly_exit_alert(wf, floor_px=floor_px),
+                    "stale": False,
+                    "entry_status": classify_weekly_entry_status(0.0, init_alert.get("tier"), is_stale=False),
+                    "alert": init_alert,
                     "exit_alert_week": None,
                     "score": _compute_weekly_score(row),
                     "last_week_ending": wk_iso,
@@ -1061,13 +1239,30 @@ def update_weekly_from_run(
 
     watch_rows.sort(key=lambda r: (float(r.get("score") or 0.0), float(r.get("off_ceiling_pct") or -99.0)), reverse=True)
 
-    # Sort Weekly Active BUYs: EXIT_ALERT first (needs immediate review!), then WEAKENING, then SAFE_ENTRY intact
+    # Mark any Weekly Active BUY whose data went stale (missing completed bar
+    # for `latest_completed_wk` due to fetch failure, suspension, or delisting)
+    # so it NEVER retains an unconfirmed green SAFE_ENTRY badge.
+    for sym, b_entry in active_buys.items():
+        is_stale = b_entry.get("last_week_ending") != latest_completed_wk
+        b_entry["stale"] = is_stale
+        if is_stale:
+            b_entry["entry_status"] = "stale"
+        else:
+            b_entry["entry_status"] = classify_weekly_entry_status(
+                float(b_entry.get("pct_from_trigger") or 0.0),
+                (b_entry.get("alert") or {}).get("tier"),
+                is_stale=False,
+            )
+
+    # Sort Weekly Active BUYs: EXIT_ALERT first (needs immediate review!), then WEAKENING, then SAFE_ENTRY intact, STALE last
     tier_ord = {"exit_alert": 3, "weakening": 2, "intact": 1}
+    status_ord = {"safe_entry": 3, "missed_early_entry": 2, "review": 1, "stale": 0}
     active_buys_sorted = sorted(
         active_buys.values(),
         key=lambda b: (
+            0 if b.get("stale") else 1,
             tier_ord.get((b.get("alert") or {}).get("tier") or "intact", 0),
-            1 if b.get("entry_status") == "safe_entry" else 0,
+            status_ord.get(str(b.get("entry_status") or ""), 0),
             str(b.get("promoted_week") or ""),
             float(b.get("score") or 0.0),
         ),
@@ -1095,9 +1290,12 @@ def update_weekly_from_run(
     if persist:
         save_weekly_state(new_state, state_path)
 
-    intact_c = sum(1 for b in active_buys_sorted if (b.get("alert") or {}).get("tier") == "intact")
-    weak_c = sum(1 for b in active_buys_sorted if (b.get("alert") or {}).get("tier") == "weakening")
-    exit_c = sum(1 for b in active_buys_sorted if (b.get("alert") or {}).get("tier") == "exit_alert")
+    intact_c = sum(1 for b in active_buys_sorted if not b.get("stale") and (b.get("alert") or {}).get("tier") == "intact")
+    weak_c = sum(1 for b in active_buys_sorted if not b.get("stale") and (b.get("alert") or {}).get("tier") == "weakening")
+    exit_c = sum(1 for b in active_buys_sorted if not b.get("stale") and (b.get("alert") or {}).get("tier") == "exit_alert")
+    safe_c = sum(1 for b in active_buys_sorted if b.get("entry_status") == "safe_entry")
+    review_c = sum(1 for b in active_buys_sorted if b.get("entry_status") == "review")
+    stale_c = sum(1 for b in active_buys_sorted if b.get("entry_status") == "stale")
 
     return {
         "completed_week_ending": latest_completed_wk,
@@ -1113,6 +1311,9 @@ def update_weekly_from_run(
         "replayed_weeks": replayed_weeks,
         "stats": {
             "active_buys_total": len(active_buys_sorted),
+            "safe_entry_count": safe_c,
+            "review_count": review_c,
+            "stale_count": stale_c,
             "intact_count": intact_c,
             "weakening_count": weak_c,
             "exit_alert_count": exit_c,

@@ -131,7 +131,8 @@ PROMO_MIN_MA50_SLOPE_PCT: float = 0.0     # tunable — MA50 > MA150 & strictly 
 AVWAP_LOOKBACK_BARS: int = 90             # tunable — base-low anchored VWAP window (PRINCIPLES §2.3)
 
 # Persistent Active BUY lifecycle (3-month to 1-year positional momentum horizon)
-ACTIVE_BUY_SAFE_BAND_PCT: float = 5.0     # tunable — <= +5% vs trigger = SAFE_ENTRY; > +5% = MISSED_EARLY_ENTRY
+ACTIVE_BUY_SAFE_BAND_PCT: float = 5.0     # tunable — <= +5% vs trigger upper bound of SAFE_ENTRY
+ACTIVE_BUY_SAFE_LOW_PCT: float = -5.0     # tunable — < -5% below trigger downgrades to REVIEW (not SAFE_ENTRY)
 ACTIVE_BUY_REVIEW_20_MULT: float = 1.20   # legacy compat (+20%)
 ACTIVE_BUY_REVIEW_30_MULT: float = 1.30   # legacy compat (+30%)
 ACTIVE_BUY_REVIEW_25_MULT: float = 1.25   # tunable — +25% 3-6m positional milestone
@@ -357,6 +358,28 @@ def _compute_rs_60d(df: pd.DataFrame, index_close: Optional[pd.Series]) -> Optio
     return _compute_rs_nd(df, index_close, 60)
 
 
+def _causal_dv_ok(sub_df: pd.DataFrame) -> bool:
+    """Evaluate the live [DV] distribution veto directly from causal OHLCV.
+
+    Reuses `backend/stages/distribution_veto.py` rules so missed-session replay
+    produces the exact same [DV] pass/block decision as a live scan.
+    """
+    try:
+        from .stages import distribution_veto as _dv
+        if _dv._load_mode() != "block":
+            return True
+        if _dv._weak_close_spike(sub_df):
+            return False
+        if _dv._gap_up_weak_close(sub_df):
+            return False
+        is_cluster, _ = _dv._dist_day_cluster(sub_df)
+        if is_cluster:
+            return False
+        return True
+    except Exception:
+        return True
+
+
 def compute_bar_snapshot(
     df: Optional[pd.DataFrame],
     stage_results: Optional[dict] = None,
@@ -365,6 +388,7 @@ def compute_bar_snapshot(
     *,
     _precomputed: Optional[dict[str, np.ndarray]] = None,
     _end_idx: Optional[int] = None,
+    _check_dv: bool = True,
 ) -> Optional[dict]:
     """Extract all causal price/volume features for the last bar of `df`
     (or bar `_end_idx`, inclusive, when `_precomputed` is supplied).
@@ -478,13 +502,19 @@ def compute_bar_snapshot(
             mf_clean = False
 
         # Stage flags (fall back to direct causal math when stage_results omitted,
-        # e.g. during cold-start prior-bar evaluation)
+        # e.g. during missed-session replay, matching live stage gates exactly)
+        sub_df = df if end == len(df) else df.iloc[:end]
         sr = stage_results or {}
         if "HR" in sr:
             hr_ok = bool(sr["HR"].passed)
         else:
             hr_ok = (ret30 <= 25.0) and (vs_ma50 <= 25.0)
-        dv_ok = bool(sr["DV"].passed) if "DV" in sr else True
+        if "DV" in sr:
+            dv_ok = bool(sr["DV"].passed)
+        elif _check_dv:
+            dv_ok = _causal_dv_ok(sub_df)
+        else:
+            dv_ok = True
         ltv_ok = bool(sr["LTV"].passed) if "LTV" in sr else (obv90 is None or obv90 >= 0.0)
         ac_pass = bool(sr["AC"].passed) if "AC" in sr else False
         cs_pass = bool(sr["CS"].passed) if "CS" in sr else (
@@ -493,7 +523,7 @@ def compute_bar_snapshot(
         if "BR" in sr:
             br_pass = bool(sr["BR"].passed)
         else:
-            br_pass = bool(hi20 > 0.0 and cl > hi20 and vol_ratio_50 >= 1.3 and ut_val >= 0.67)
+            br_pass = bool(hi20 > 0.0 and cl >= hi20 and vol_ratio_50 >= 1.3 and ut_val >= 0.67)
 
         deliv_ok = bool((delivery or {}).get("available"))
         deliv_pct = _num((delivery or {}).get("latest_pct")) if deliv_ok else None
@@ -503,7 +533,6 @@ def compute_bar_snapshot(
 
         avwap_90, avwap_90_slope = _compute_avwap_90_arrays(h, l, c, v)
         above_avwap = (avwap_90 is None) or (cl >= avwap_90)
-        sub_df = df if end == len(df) else df.iloc[:end]
         rs_60d = _compute_rs_60d(sub_df, index_close) if index_close is not None else None
         rs_120d = _compute_rs_nd(sub_df, index_close, 120) if index_close is not None else None
 
@@ -782,7 +811,7 @@ def _seed_prior_watch_entry(
     seeded: Optional[dict] = None
     idx_vals = df.index
     for idx in range(start_idx, n - 1):  # strictly prior bars (never today!)
-        snap = compute_bar_snapshot(df, _precomputed=pre, _end_idx=idx)
+        snap = compute_bar_snapshot(df, _precomputed=pre, _end_idx=idx, _check_dv=False)
         if snap is None:
             seeded = None
             continue
@@ -979,6 +1008,71 @@ def check_active_buy_exit(buy_entry: dict, snap: dict) -> Optional[str]:
     return None
 
 
+def classify_daily_entry_status(
+    pct: float,
+    flow_status: str,
+    weekly_alert_tier: Optional[str] = None,
+    *,
+    is_stale: bool = False,
+) -> str:
+    """Actionable entry badge for a Persistent Daily Active BUY.
+
+      - 'stale'              : missing fresh EOD bar on latest run
+      - 'review'             : selling warning, weakening/exit alert, or deep
+                               pullback (< -5% below trigger) — wait for fresh
+                               confirmation rather than treating as SAFE ENTRY
+      - 'missed_early_entry' : > +5% above trigger (extended — don't chase)
+      - 'safe_entry'         : within [-5%, +5%] of trigger AND flow intact
+    """
+    if is_stale:
+        return "stale"
+    if weekly_alert_tier in ("weakening", "exit_alert") or flow_status == "selling_warning":
+        return "review"
+    if pct > ACTIVE_BUY_SAFE_BAND_PCT:
+        return "missed_early_entry"
+    if pct < ACTIVE_BUY_SAFE_LOW_PCT:
+        return "review"
+    return "safe_entry"
+
+
+def _active_buy_sort_key(b: dict) -> tuple:
+    status_ord = {
+        "safe_entry": 3,
+        "missed_early_entry": 2,
+        "review": 1,
+        "stale": 0,
+    }
+    return (
+        status_ord.get(str(b.get("entry_status") or ""), 0),
+        1 if b.get("flow_status") == "intact" else 0,
+        str(b.get("promoted_date") or ""),
+        float(b.get("watch_score") or 0.0),
+    )
+
+
+def refresh_daily_active_buys_summary(watchlist_snapshot: dict) -> None:
+    """Re-classify Daily Active BUY entry_status & stats after attaching
+    advisory Weekly Stage-4 alerts (e.g. in orchestrator Phase 2)."""
+    buys = watchlist_snapshot.get("active_buys")
+    if not isinstance(buys, list):
+        return
+    for b in buys:
+        is_stale = bool(b.get("stale"))
+        pct = float(b.get("pct_from_trigger") or 0.0)
+        flow_st = str(b.get("flow_status") or "intact")
+        wk_tier = (b.get("weekly_exit_alert") or {}).get("tier")
+        b["entry_status"] = classify_daily_entry_status(
+            pct, flow_st, wk_tier, is_stale=is_stale,
+        )
+    buys.sort(key=_active_buy_sort_key, reverse=True)
+    stats = watchlist_snapshot.get("stats")
+    if isinstance(stats, dict):
+        stats["safe_entry_count"] = sum(1 for b in buys if b.get("entry_status") == "safe_entry")
+        stats["missed_entry_count"] = sum(1 for b in buys if b.get("entry_status") == "missed_early_entry")
+        stats["review_count"] = sum(1 for b in buys if b.get("entry_status") == "review")
+        stats["stale_count"] = sum(1 for b in buys if b.get("entry_status") == "stale")
+
+
 def _refresh_active_buy_fields(buy_entry: dict, snap: dict) -> None:
     """Update live positional status & numeric technical metrics on an Active BUY."""
     trig_px = float(buy_entry.get("trigger_price") or snap["close"])
@@ -987,13 +1081,17 @@ def _refresh_active_buy_fields(buy_entry: dict, snap: dict) -> None:
     prev_peak = _num(buy_entry.get("peak_pct_since_trigger"))
     peak = max(prev_peak if prev_peak is not None else pct, pct)
 
+    flow_status = assess_active_buy_flow(snap)
+    wk_tier = (buy_entry.get("weekly_exit_alert") or {}).get("tier")
+
     buy_entry["current_price"] = round(cl, 2)
     buy_entry["pct_from_trigger"] = round(pct, 1)
     buy_entry["peak_pct_since_trigger"] = round(peak, 1)
-    buy_entry["entry_status"] = (
-        "safe_entry" if pct <= ACTIVE_BUY_SAFE_BAND_PCT else "missed_early_entry"
+    buy_entry["stale"] = False
+    buy_entry["flow_status"] = flow_status
+    buy_entry["entry_status"] = classify_daily_entry_status(
+        pct, flow_status, wk_tier, is_stale=False,
     )
-    buy_entry["flow_status"] = assess_active_buy_flow(snap)
     buy_entry["safe_entry_max"] = round(trig_px * (1.0 + ACTIVE_BUY_SAFE_BAND_PCT / 100.0), 2)
     buy_entry["review_zone_20"] = round(trig_px * ACTIVE_BUY_REVIEW_20_MULT, 2)
     buy_entry["review_zone_30"] = round(trig_px * ACTIVE_BUY_REVIEW_30_MULT, 2)
@@ -1063,6 +1161,9 @@ def _step_single_day(
     delivery_lookup: dict[str, Optional[dict]],
     index_close: Optional[pd.Series],
     precomputed_by_sym: Optional[dict[str, dict[str, np.ndarray]]] = None,
+    latest_universe_bar: Optional[str] = None,
+    latest_bar_by_sym: Optional[dict[str, str]] = None,
+    prior_updated_date: Optional[str] = None,
 ) -> tuple[list[tuple[PipelineResult, dict]], list[dict], list[dict], list[dict], list[str]]:
     """Execute one strictly causal trading-day transition across all symbols."""
     # Decrement cooldowns once per new trading day
@@ -1095,6 +1196,35 @@ def _step_single_day(
         pre = precomputed_by_sym.get(sym) if precomputed_by_sym is not None else None
         end_idx: Optional[int] = None
         if use_live_stages:
+            sym_bar = (
+                latest_bar_by_sym.get(sym)
+                if latest_bar_by_sym is not None
+                else (
+                    df_full.index[-1].strftime("%Y-%m-%d")
+                    if hasattr(df_full.index[-1], "strftime")
+                    else None
+                )
+            )
+            # Gate stale/lagging bars BEFORE advancing state so yesterday's bar
+            # can NEVER increment watch days or promote a BUY on `day_iso`.
+            if latest_universe_bar is not None and sym_bar is not None and sym_bar < latest_universe_bar:
+                continue
+            if (
+                not same_day_rerun
+                and prior_updated_date is not None
+                and sym_bar is not None
+                and sym_bar == prior_updated_date
+                and sym_bar < day_iso
+            ):
+                continue
+            _prior_rec = active_buys.get(sym) or active.get(sym)
+            if (
+                _prior_rec is not None
+                and sym_bar is not None
+                and sym_bar < day_iso
+                and _prior_rec.get("last_seen_date") == sym_bar
+            ):
+                continue
             df = df_full
             end_idx = len(df_full) - 1
             stage_res = getattr(res, "stage_results", None)
@@ -1120,7 +1250,7 @@ def _step_single_day(
             df = df_full
             end_idx = pos
             stage_res = None
-            deliv = None
+            deliv = delivery_lookup.get(sym)
 
         snap = compute_bar_snapshot(
             df, stage_res, deliv, index_close=index_close,
@@ -1347,38 +1477,67 @@ def update_watchlist_from_run(
     cooldowns: dict[str, dict] = dict(state.get("cooldowns") or {})
     by_sym: dict[str, PipelineResult] = {r.symbol: r for r in results}
 
-    # Resolve delivery advisories ONCE in a single batch load (avoids
-    # re-reading 30 delivery files x 350 symbols = 10,500 disk reads!)
+    # Any-day multi-session causal replay for missed trading days
+    replayed_dates = _discover_missed_eod_dates(results, last_updated, today_iso)
+
+    def _map_delivery_batch(batch: dict[str, dict]) -> dict[str, Optional[dict]]:
+        mapped: dict[str, Optional[dict]] = {}
+        for sym in by_sym:
+            adv = batch.get(sym)
+            if adv is None and not sym.upper().endswith(".NS"):
+                adv = batch.get(f"{sym.upper()}.NS")
+            mapped[sym] = adv
+        return mapped
+
+    # Resolve delivery advisories ONCE (point-in-time per replayed date when
+    # replaying missed sessions, so live and catch-up replay see identical data).
+    delivery_corpus = None
     if delivery_lookup is None:
         delivery_lookup = {}
         try:
-            from .delivery import all_advisories
-            batch = all_advisories()
-            for sym in by_sym:
-                adv = batch.get(sym)
-                if adv is None and not sym.upper().endswith(".NS"):
-                    adv = batch.get(f"{sym.upper()}.NS")
-                delivery_lookup[sym] = adv
+            from . import delivery as _deliv_mod
+            if replayed_dates:
+                delivery_corpus = _deliv_mod.load_delivery_corpus()
+                delivery_lookup = _map_delivery_batch(
+                    _deliv_mod.advisories_from_corpus(delivery_corpus, as_of_iso=today_iso)
+                )
+            else:
+                delivery_lookup = _map_delivery_batch(
+                    _deliv_mod.all_advisories(as_of_iso=today_iso)
+                )
         except Exception:
             delivery_lookup = {}
 
     # Precompute strictly causal arrays once per symbol (reused by replay & cold-start)
     precomputed_by_sym: dict[str, dict[str, np.ndarray]] = {}
+    latest_bar_by_sym: dict[str, str] = {}
+    latest_universe_bar: Optional[str] = None
     for sym, res in by_sym.items():
         df_full = getattr(res, "ohlcv", None)
         if df_full is not None and not df_full.empty and len(df_full) >= 200:
             try:
                 precomputed_by_sym[sym] = _precompute_causal_arrays(df_full)
+                last_ts = df_full.index[-1]
+                if hasattr(last_ts, "strftime"):
+                    b_iso = last_ts.strftime("%Y-%m-%d")
+                    latest_bar_by_sym[sym] = b_iso
+                    if latest_universe_bar is None or b_iso > latest_universe_bar:
+                        latest_universe_bar = b_iso
             except Exception:
                 pass
 
-    # Any-day multi-session causal replay for missed trading days
-    replayed_dates = _discover_missed_eod_dates(results, last_updated, today_iso)
     replayed_drops: list[dict] = []
     replayed_promos: list[dict] = []
     replayed_failed_buys: list[dict] = []
 
     for r_iso in replayed_dates:
+        if delivery_corpus is not None:
+            from .delivery import advisories_from_corpus
+            replay_deliv_lookup = _map_delivery_batch(
+                advisories_from_corpus(delivery_corpus, as_of_iso=r_iso)
+            )
+        else:
+            replay_deliv_lookup = delivery_lookup
         _, r_promos, r_drops, r_fails, _ = _step_single_day(
             day_iso=r_iso,
             by_sym=by_sym,
@@ -1388,7 +1547,7 @@ def update_watchlist_from_run(
             is_cold_start=False,
             same_day_rerun=False,
             use_live_stages=False,
-            delivery_lookup=delivery_lookup,
+            delivery_lookup=replay_deliv_lookup,
             index_close=index_close,
             precomputed_by_sym=precomputed_by_sym,
         )
@@ -1421,6 +1580,9 @@ def update_watchlist_from_run(
         delivery_lookup=delivery_lookup,
         index_close=index_close,
         precomputed_by_sym=precomputed_by_sym,
+        latest_universe_bar=latest_universe_bar,
+        latest_bar_by_sym=latest_bar_by_sym,
+        prior_updated_date=last_updated,
     )
 
     # Sort promoted candidates strongest-first (breakout > pocket_pivot, then watch_score + composite)
@@ -1433,15 +1595,38 @@ def update_watchlist_from_run(
         reverse=True,
     )
 
-    # Sort Persistent Active BUYs: SAFE_ENTRY first, then newest promoted_date, then watch_score
+    # Mark any Persistent Active BUY whose data went stale (missing from this
+    # run, lagging behind the universe's latest EOD bar, or unchanged from the
+    # prior session) as `stale` so it never retains a stale green SAFE_ENTRY badge.
+    for sym, b in active_buys.items():
+        sym_bar = latest_bar_by_sym.get(sym)
+        unchanged_prior_bar = (
+            not same_day_rerun
+            and last_updated is not None
+            and sym_bar is not None
+            and sym_bar == last_updated
+            and sym_bar < today_iso
+        )
+        is_stale = (
+            b.get("last_seen_date") != today_iso
+            or unchanged_prior_bar
+            or (latest_universe_bar is not None and sym_bar is not None and sym_bar < latest_universe_bar)
+        )
+        b["stale"] = is_stale
+        if is_stale:
+            b["entry_status"] = "stale"
+        else:
+            b["entry_status"] = classify_daily_entry_status(
+                float(b.get("pct_from_trigger") or 0.0),
+                str(b.get("flow_status") or "intact"),
+                (b.get("weekly_exit_alert") or {}).get("tier"),
+                is_stale=False,
+            )
+
+    # Sort Persistent Active BUYs: SAFE_ENTRY first, then MISSED_EARLY, REVIEW, STALE
     active_buys_sorted = sorted(
         active_buys.values(),
-        key=lambda b: (
-            1 if b.get("entry_status") == "safe_entry" else 0,
-            1 if b.get("flow_status") == "intact" else 0,
-            str(b.get("promoted_date") or ""),
-            float(b.get("watch_score") or 0.0),
-        ),
+        key=_active_buy_sort_key,
         reverse=True,
     )
 
@@ -1482,9 +1667,20 @@ def update_watchlist_from_run(
     ]
     recent_failed_buys = (new_fails_all + prior_fails)[:MAX_RECENT_DROPS]
 
+    # If ZERO symbols had a fresh bar beyond `last_updated`, keep `last_updated`
+    # untouched so when fresh EOD data arrives tomorrow, the missed date still replays.
+    all_bars_stale = (
+        not same_day_rerun
+        and last_updated is not None
+        and latest_universe_bar is not None
+        and latest_universe_bar == last_updated
+        and latest_universe_bar < today_iso
+    )
+    persisted_updated_date = last_updated if all_bars_stale else today_iso
+
     new_state = {
         "schema_version": 2,
-        "last_updated_date": today_iso,
+        "last_updated_date": persisted_updated_date,
         "updated_at": datetime.now(IST).isoformat(timespec="seconds"),
         "active": active,
         "active_buys": active_buys,
@@ -1498,7 +1694,9 @@ def update_watchlist_from_run(
 
     armed_count = sum(1 for e in active_sorted if int(e.get("days_watched") or 0) >= min_days)
     safe_entry_cnt = sum(1 for b in active_buys_sorted if b.get("entry_status") == "safe_entry")
-    missed_entry_cnt = len(active_buys_sorted) - safe_entry_cnt
+    missed_entry_cnt = sum(1 for b in active_buys_sorted if b.get("entry_status") == "missed_early_entry")
+    review_cnt = sum(1 for b in active_buys_sorted if b.get("entry_status") == "review")
+    stale_cnt = sum(1 for b in active_buys_sorted if b.get("entry_status") == "stale")
     closest = None
     armed_list = [e for e in active_sorted if int(e.get("days_watched") or 0) >= min_days]
     if armed_list:
@@ -1521,12 +1719,15 @@ def update_watchlist_from_run(
         "dropped_today": dropped_today,
         "failed_buys_today": failed_buys_today,
         "recent_drops": recent_drops[:12],
+        "recent_promotions": recent_promotions[:12],
         "recent_failed_buys": recent_failed_buys[:10],
         "replayed_dates": replayed_dates,
         "stats": {
             "active_buys_total": len(active_buys_sorted),
             "safe_entry_count": safe_entry_cnt,
             "missed_entry_count": missed_entry_cnt,
+            "review_count": review_cnt,
+            "stale_count": stale_cnt,
             "failed_buys_today": len(failed_buys_today),
             "replayed_sessions": len(replayed_dates),
             "active_total": len(active_sorted),

@@ -1,0 +1,17 @@
+# Stockiya — My Invested Holdings (Always Monitored)
+# ===================================================
+# Add or remove NSE symbols below (one per line, `.NS` suffix optional).
+# Blank lines and `#` comments are ignored.
+#
+# Every listed stock is evaluated inside the SAME single daily pipeline run
+# (no extra universe scans) and shown in "My Invested Holdings" at the very
+# bottom of the Stockiya page — even if the stock sits outside the Top-350
+# scan universe (e.g. SARDAEN).
+#
+# You can edit this file directly OR use the + Add / × buttons in the UI
+# (which update this file in place). Override path via STOCKYA_MY_HOLDINGS_FILE.
+
+SARDAEN
+POLYCAB
+UNITDSPR
+GRASIM

@@ -218,6 +218,8 @@ export function WeeklyAccumulationPanel({
   const maxWeeks = weekly.max_hold_weeks ?? 52
   const safeBandPct = weekly.safe_entry_band_pct ?? 5
   const safeCount = buys.filter((b) => b.entry_status === 'safe_entry').length
+  const reviewCount = buys.filter((b) => b.entry_status === 'review').length
+  const staleCount = buys.filter((b) => b.entry_status === 'stale').length
 
   return (
     <section className="mt-7">
@@ -252,6 +254,16 @@ export function WeeklyAccumulationPanel({
             <CheckCircle2 className="h-3.5 w-3.5" />
             {safeCount} safe entry
           </span>
+          {reviewCount > 0 && (
+            <span className="rounded-full bg-rose-100 px-2.5 py-1 text-rose-800">
+              {reviewCount} review
+            </span>
+          )}
+          {staleCount > 0 && (
+            <span className="rounded-full bg-slate-200 px-2.5 py-1 text-slate-700">
+              {staleCount} stale
+            </span>
+          )}
           <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-700">
             {stats.intact_count} intact
           </span>
@@ -297,7 +309,6 @@ export function WeeklyAccumulationPanel({
                 const k = `wb:${row.symbol}`
                 const isOpen = !!expanded[k]
                 const tier = row.alert?.tier ?? 'intact'
-                const isSafe = row.entry_status === 'safe_entry'
                 return (
                   <Fragment key={k}>
                     <tr
@@ -349,9 +360,23 @@ export function WeeklyAccumulationPanel({
                       </td>
 
                       <td className="px-3 py-3 text-center font-mono text-[11px] font-bold">
-                        {isSafe ? (
+                        {row.entry_status === 'safe_entry' ? (
                           <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-emerald-800">
                             SAFE ENTRY
+                          </span>
+                        ) : row.entry_status === 'review' ? (
+                          <span
+                            className="rounded-full bg-rose-100 px-2.5 py-0.5 text-rose-800"
+                            title="Below safe band or alert active — wait for fresh confirmation"
+                          >
+                            REVIEW
+                          </span>
+                        ) : row.entry_status === 'stale' ? (
+                          <span
+                            className="rounded-full bg-slate-200 px-2.5 py-0.5 text-slate-700"
+                            title={`No completed bar for wk ${weekly.completed_week_ending ?? '—'} — status unconfirmed`}
+                          >
+                            STALE
                           </span>
                         ) : (
                           <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-amber-900">

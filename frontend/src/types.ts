@@ -867,7 +867,8 @@ export interface WeeklyActiveBuyRow {
   review_zone_25?: number | null
   review_zone_30?: number | null
   review_zone_50?: number | null
-  entry_status: 'safe_entry' | 'missed_early_entry' | string
+  stale?: boolean
+  entry_status: 'safe_entry' | 'missed_early_entry' | 'review' | 'stale' | string
   alert?: WeeklyExitAlert | null
   exit_alert_week?: string | null
   score?: number | null
@@ -918,6 +919,9 @@ export interface WeeklyAccumulationSnapshot {
   replayed_weeks?: string[]
   stats: {
     active_buys_total: number
+    safe_entry_count?: number
+    review_count?: number
+    stale_count?: number
     intact_count: number
     weakening_count: number
     exit_alert_count: number
@@ -940,7 +944,8 @@ export interface PersistentActiveBuyRow {
   current_price: number
   pct_from_trigger: number
   peak_pct_since_trigger?: number | null
-  entry_status: 'safe_entry' | 'missed_early_entry' | string
+  stale?: boolean
+  entry_status: 'safe_entry' | 'missed_early_entry' | 'review' | 'stale' | string
   flow_status: 'intact' | 'selling_warning' | string
   support_floor: number
   base60_floor?: number | null
@@ -1038,6 +1043,8 @@ export interface AccumulationWatchlistSnapshot {
     active_buys_total?: number
     safe_entry_count?: number
     missed_entry_count?: number
+    review_count?: number
+    stale_count?: number
     failed_buys_today?: number
     replayed_sessions?: number
     active_total: number
@@ -1052,6 +1059,57 @@ export interface AccumulationWatchlistSnapshot {
       pivot_high?: number | null
     } | null
   }
+}
+
+export interface MyHoldingRow {
+  symbol: string
+  company?: string | null
+  sector?: string | null
+  in_universe: boolean
+  bar_date?: string | null
+  data_status: 'ok' | 'stale' | 'short_history' | 'pending_refresh' | 'no_data' | string
+  stale: boolean
+  status_note?: string | null
+  board_status:
+    | 'both_buys'
+    | 'daily_buy'
+    | 'weekly_buy'
+    | 'watchlist_armed'
+    | 'watchlist_building'
+    | 'weekly_watch'
+    | 'none'
+    | string
+  daily_entry_status?: string | null
+  weekly_entry_status?: string | null
+  current_price?: number | null
+  day_change_pct?: number | null
+  ret_30d_pct?: number | null
+  ret_180d_pct?: number | null
+  vs_ma50_pct?: number | null
+  vs_ma150_pct?: number | null
+  pos_52w_pct?: number | null
+  support_20d?: number | null
+  base60_floor?: number | null
+  base60_depth_pct?: number | null
+  flow_status?: 'intact' | 'selling_warning' | string | null
+  weekly_alert?: WeeklyExitAlert | null
+  obv_20d?: number | null
+  obv_90d?: number | null
+  cmf_21d?: number | null
+  delivery_pct?: number | null
+  delivery_trend?: string | null
+  rs_60d?: number | null
+  rs_120d?: number | null
+  metrics?: TechnicalMetrics | null
+  weekly_metrics?: WeeklyMetrics | null
+}
+
+export interface HoldingMutationResponse {
+  symbol: string
+  removed?: boolean
+  symbols: string[]
+  row?: MyHoldingRow
+  my_holdings: MyHoldingRow[]
 }
 
 export interface PicksResponse {
@@ -1076,6 +1134,8 @@ export interface PicksResponse {
   accumulation_watchlist?: AccumulationWatchlistSnapshot | null
   // Parallel Weekly Self-Normalized Accumulation Engine + 2-Tier E2 Alert Pilot.
   weekly_accumulation?: WeeklyAccumulationSnapshot | null
+  // User's invested holdings always checked in the same single run (config/my_holdings.txt).
+  my_holdings?: MyHoldingRow[] | null
   // Section 2 — tiled monitoring dashboard over the recent-picks cohort.
   section2_dashboard?: Section2Dashboard
 }
