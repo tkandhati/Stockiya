@@ -15,11 +15,10 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 import time
 
 from backend.day_freshness import should_serve_cache
-from backend.orchestrator import run_universe
+from backend.orchestrator import PIPELINE_RUN_LOCK, run_universe
 from backend.stages.render import PICKS_SCHEMA_VERSION
 from backend.trading_day import (
     classify_pre_pipeline,
@@ -27,15 +26,15 @@ from backend.trading_day import (
     load_previous_picks,
 )
 
-from .picks_cache import delete_picks, ist_today_iso, read_picks, write_picks
+from .picks_cache import _picks_path, delete_picks, ist_today_iso, read_picks, write_picks
 from .schemas import PicksResponse
 
 log = logging.getLogger("picks")
 
-# Single-flight lock: prevents concurrent /api/picks requests (e.g., page
-# reloads or React Query retries before 16:00 IST) from stacking overlapping
-# full-universe scans on top of each other.
-_GEN_LOCK = threading.Lock()
+# Single-flight lock shared with `backend/catchup.py`: prevents concurrent
+# `/api/picks` requests AND background startup catch-up from stacking
+# overlapping full-universe scans or overwriting watchlist state out of order.
+_GEN_LOCK = PIPELINE_RUN_LOCK
 _LAST_GEN_MONO: float = 0.0
 _LAST_GEN_DATE: str = ""
 _MIN_REGEN_COOLDOWN_S: float = 600.0  # 10 min pre-16:00 reuse window
@@ -89,13 +88,26 @@ def generate_picks(force: bool = False) -> PicksResponse:
     raw_today = ist_today_iso()
     today = latest_completed_trading_day_iso(raw_today)
     with _GEN_LOCK:
-        # If another request JUST completed a run for effective trading day while
-        # we waited on the lock, reuse its persisted file instead of re-running.
-        if not force and _LAST_GEN_DATE == today and (time.monotonic() - _LAST_GEN_MONO) < _MIN_REGEN_COOLDOWN_S:
-            fresh = read_picks(today)
-            if fresh and int(fresh.get("schema_version") or 0) >= PICKS_SCHEMA_VERSION:
-                log.info("Reusing just-generated picks for %s (within %.0fs cooldown)", today, _MIN_REGEN_COOLDOWN_S)
-                return PicksResponse(**fresh)
+        # If another request OR background startup catch-up JUST completed a
+        # run for effective trading day while we waited on the lock, reuse its
+        # persisted file instead of running a duplicate 350-stock scan.
+        if not force:
+            p_path = _picks_path(today)
+            recently_written = (
+                p_path.exists()
+                and (time.time() - p_path.stat().st_mtime) < _MIN_REGEN_COOLDOWN_S
+            )
+            in_mem_fresh = (
+                _LAST_GEN_DATE == today
+                and (time.monotonic() - _LAST_GEN_MONO) < _MIN_REGEN_COOLDOWN_S
+            )
+            if in_mem_fresh or recently_written or (p_path.exists() and (should_serve_cache() or not classify_pre_pipeline(raw_today).is_trading_day)):
+                fresh = read_picks(today)
+                if fresh and int(fresh.get("schema_version") or 0) >= PICKS_SCHEMA_VERSION:
+                    log.info("Reusing just-generated picks for %s (within %.0fs cooldown / post-lock hit)", today, _MIN_REGEN_COOLDOWN_S)
+                    _LAST_GEN_DATE = today
+                    _LAST_GEN_MONO = time.monotonic()
+                    return PicksResponse(**fresh)
 
         if force:
             _refresh_nse_flow_best_effort()

@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import {
   AlertTriangle,
   Calendar,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ShieldAlert,
@@ -215,22 +216,22 @@ export function WeeklyAccumulationPanel({
   const stats = weekly.stats
   const exitTag = weekly.exit_model === 'legacy_e2' ? 'E2' : 'Stage-4'
   const maxWeeks = weekly.max_hold_weeks ?? 52
+  const safeBandPct = weekly.safe_entry_band_pct ?? 5
+  const safeCount = buys.filter((b) => b.entry_status === 'safe_entry').length
 
   return (
-    <section className="mt-12 border-t border-slate-200 pt-8">
+    <section className="mt-7">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex items-start gap-3">
           <span className="mt-1 h-5 w-1 flex-shrink-0 rounded-full bg-indigo-500" />
           <div>
             <h2 className="flex items-center gap-2 text-lg font-bold text-slate-900">
               <Calendar className="h-4 w-4 text-indigo-600" />
-              Weekly Accumulation · Parallel Pilot ({stats.active_buys_total})
+              Weekly Active BUYs ({stats.active_buys_total})
             </h2>
             <p className="mt-0.5 font-mono text-xs text-slate-500">
               Completed wk {weekly.completed_week_ending ?? '—'}
-              {weekly.current_week_in_progress ? ' (mid-week partial excluded)' : ''} · 13w ceiling · 3m–1y ({maxWeeks}w)
-              {weekly.base_floor_guard_enabled !== false ? ' · ≥6/8w > 30w MA' : ''}
-              {weekly.pocket_pivot_enabled ? ' · Weekly PP' : ''} · {exitTag} exit alerts
+              {weekly.current_week_in_progress ? ' (mid-week partial excluded)' : ''} · 13w breakout · Safe band &le; +{safeBandPct}% · 3m–1y ({maxWeeks}w) · {exitTag} exit alerts · Click row for metrics
             </p>
           </div>
         </div>
@@ -247,7 +248,11 @@ export function WeeklyAccumulationPanel({
               {stats.weakening_count} weakening
             </span>
           )}
-          <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800">
+          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800">
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            {safeCount} safe entry
+          </span>
+          <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-700">
             {stats.intact_count} intact
           </span>
           {watch.length > 0 && (
@@ -256,7 +261,7 @@ export function WeeklyAccumulationPanel({
               onClick={() => setShowWatch((v) => !v)}
               className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-indigo-800 transition hover:bg-indigo-100"
             >
-              {watch.length} weekly coils {showWatch ? '▾' : '▸'}
+              {watch.length} weekly watchlist {showWatch ? '▾' : '▸'}
             </button>
           )}
           {exits.length > 0 && (
@@ -345,12 +350,12 @@ export function WeeklyAccumulationPanel({
 
                       <td className="px-3 py-3 text-center font-mono text-[11px] font-bold">
                         {isSafe ? (
-                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-emerald-700">
-                            SAFE
+                          <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-emerald-800">
+                            SAFE ENTRY
                           </span>
                         ) : (
-                          <span className="rounded-full bg-amber-50 px-2 py-0.5 text-amber-800">
-                            MISSED
+                          <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-amber-900">
+                            MISSED EARLY
                           </span>
                         )}
                       </td>
@@ -406,8 +411,8 @@ export function WeeklyAccumulationPanel({
           </table>
         </div>
       ) : (
-        <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 font-mono text-xs text-slate-600">
-          0 active Weekly Pilot BUYs for completed week {weekly.completed_week_ending ?? '—'}.
+        <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 font-mono text-xs text-slate-600">
+          0 Weekly Active BUYs for completed week {weekly.completed_week_ending ?? '—'}.
         </div>
       )}
 

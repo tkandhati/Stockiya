@@ -100,9 +100,13 @@ def policies() -> list[Policy]:
                "STOCKYA_ARCHIVE_DEALS_RAW_DAYS", 0,
                "NSE bulk/block deal CSVs (single rolling ~3-month file each). Overwritten daily."),
         Policy("delivery_daily", "generated", "rolling_days",
-               _DATA / "delivery", "MTO_*.DAT",
+               _DATA / "delivery", "MTO_*.DAT,delivery_*.csv",
                "STOCKYA_ARCHIVE_DELIVERY_DAILY_DAYS", 45,
-               "Daily delivery files generated from bhavcopy for the app-wide delivery reader."),
+               "Daily delivery files (bhavcopy MTO + NSE MTO). Pruned after 45 days."),
+        Policy("yf_cache", "downloaded", "rolling_days",
+               _DATA / "yf_cache", "*.pkl",
+               "STOCKYA_YF_CACHE_KEEP_DAYS", 5,
+               "Temporary Yahoo Finance pickle cache. Pruned after 5 days."),
         Policy("ohlcv", "generated", "rolling_rows",
                _ohlcv_dir(), "*.csv",
                "STOCKYA_ARCHIVE_OHLCV_DAYS", 400,
@@ -191,6 +195,11 @@ def _apply_one(p: Policy, today: date) -> dict:
             cutoff = today - timedelta(days=p.days())
             for f in _iter(p):
                 d = _file_date(f.name)
+                if d is None:
+                    try:
+                        d = date.fromtimestamp(f.stat().st_mtime)
+                    except OSError:
+                        d = None
                 if d is not None and d < cutoff:
                     try:
                         f.unlink()
@@ -253,6 +262,18 @@ def apply(today_iso: Optional[str] = None) -> list[dict]:
     except (TypeError, ValueError):
         today = datetime.now().date()
     out = [_apply_one(p, today) for p in policies()]
+    # Sweep any stray *.tmp atomic-write intermediates left after an interrupted run.
+    tmp_removed = 0
+    for tmp_dir in (_DATA, _DATA / "profiles"):
+        if tmp_dir.exists():
+            for tf in tmp_dir.glob("*.tmp"):
+                try:
+                    tf.unlink()
+                    tmp_removed += 1
+                except OSError:
+                    pass
+    if tmp_removed:
+        out.append({"category": "tmp_files", "rule": "ephemeral", "removed": tmp_removed, "archived": 0})
     moved = sum(r["archived"] for r in out)
     pruned = sum(max(0, r["removed"]) for r in out)
     log.info("data_archive: applied %d policies (%d pruned, %d archived)",

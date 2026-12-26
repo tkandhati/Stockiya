@@ -500,6 +500,46 @@ class TestStatefulLifecycleAndIntegration(unittest.TestCase):
         self.assertEqual(latest_completed_trading_day_iso("2026-12-20"), "2026-12-18")
         self.assertEqual(latest_completed_trading_day_iso("2026-12-21"), "2026-12-21")
 
+    def test_precomputed_causal_arrays_match_slice_snapshot_exactly(self) -> None:
+        df = _make_early_base_df(280, breakout_last_bar=True)
+        pre = WL._precompute_causal_arrays(df)
+        for end_idx in (225, 245, 279):
+            direct = WL.compute_bar_snapshot(df.iloc[: end_idx + 1])
+            fast = WL.compute_bar_snapshot(df, _precomputed=pre, _end_idx=end_idx)
+            self.assertIsNotNone(direct)
+            self.assertIsNotNone(fast)
+            self.assertEqual(set(direct.keys()), set(fast.keys()))
+            for k in direct:
+                v1, v2 = direct[k], fast[k]
+                if isinstance(v1, float) and isinstance(v2, float):
+                    self.assertAlmostEqual(v1, v2, places=8, msg=f"mismatch on {k}@{end_idx}")
+                else:
+                    self.assertEqual(v1, v2, msg=f"mismatch on {k}@{end_idx}")
+
+    def test_watchlist_uses_single_batch_delivery_load_and_shared_run_lock(self) -> None:
+        from backend import catchup, delivery, orchestrator
+        from middleware import picks as mw_picks
+
+        # Shared single-flight lock prevents catchup & /api/picks from overlapping
+        self.assertIs(mw_picks._GEN_LOCK, orchestrator.PIPELINE_RUN_LOCK)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STOCKYA_CATCHUP_MAX_DAYS", None)
+            self.assertEqual(catchup._default_catchup_max_days(), 1)
+
+        # update_watchlist_from_run loads delivery corpus ONCE via all_advisories()
+        df_base = _make_early_base_df(260)
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "wl.json"
+            with patch.object(delivery, "all_advisories", return_value={}) as m_batch, \
+                 patch.object(delivery, "delivery_advisory", side_effect=AssertionError("per-symbol call!")) as m_single:
+                WL.update_watchlist_from_run(
+                    today_iso="2026-12-25",
+                    results=[_pr("A.NS", df_base), _pr("B.NS", df_base)],
+                    state_path=state_file,
+                )
+            self.assertEqual(m_batch.call_count, 1)
+            self.assertEqual(m_single.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

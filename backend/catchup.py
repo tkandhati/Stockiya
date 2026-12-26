@@ -76,15 +76,18 @@ def _file_schema_version(path: Path) -> int:
 
 
 def _default_catchup_max_days() -> int:
-    """Cap startup backfill days (default 5 = 1 trading week, matching any-day
-    review; intermediate watchlist sessions also replay in-memory automatically).
-    Override via STOCKYA_CATCHUP_MAX_DAYS.
+    """Cap startup backfill days (default 1 = latest completed trading day only).
+
+    Both `accumulation_watchlist.py` (up to 15 missed sessions) and
+    `weekly_accumulation.py` (up to 12 missed weeks) already replay missed EOD
+    bars causally in-memory inside ONE scan — running multi-day startup loops
+    is redundant and slows first load. Override via STOCKYA_CATCHUP_MAX_DAYS.
     """
     import os as _os
     try:
-        return max(1, int(float(_os.environ.get("STOCKYA_CATCHUP_MAX_DAYS", "5"))))
+        return max(1, int(float(_os.environ.get("STOCKYA_CATCHUP_MAX_DAYS", "1"))))
     except (TypeError, ValueError):
-        return 5
+        return 1
 
 
 def list_missing_trading_days(today: Optional[date] = None, max_lookback: Optional[int] = None) -> list[date]:
@@ -191,24 +194,42 @@ def _run_nightly() -> dict:
 def _run_nightly_for(d: date) -> dict:
     """Run the orchestrator for a specific date (backfill or today).
 
-    When DATA_SOURCE=bhavcopy, wraps the run in ``bhavcopy_fetch.offline_session``
-    so startup catch-up populates the rolling OHLCV cache before scanning.
+    Serialized via `PIPELINE_RUN_LOCK` so startup catch-up never overlaps with
+    a browser `/api/picks` request (avoids duplicate 350-stock scans and
+    out-of-order writes to `accumulation_watchlist.json`). If the target date's
+    picks file already landed while waiting on the lock, reuses it cleanly.
     """
     import os as _os
-    log.info("Backfilling pipeline for %s...", d.isoformat())
-    from backend.orchestrator import run_universe
+    from backend.orchestrator import PIPELINE_RUN_LOCK, run_universe
     from backend.run_logger import daily_run_log
-    use_bhavcopy = (
-        _os.environ.get("DEMO_MODE", "0") != "1"
-        and _os.environ.get("DATA_SOURCE", "bhavcopy").lower() == "bhavcopy"
-        and _os.environ.get("STOCKYA_BHAVCOPY_AUTO", "1").strip().lower() not in ("0", "false", "no", "off", "")
-    )
-    with daily_run_log(d.isoformat(), fresh=True):
-        if use_bhavcopy:
-            from backend.bhavcopy_fetch import offline_session
-            with offline_session(d.isoformat()):
-                return run_universe(today_iso=d.isoformat())
-        return run_universe(today_iso=d.isoformat())
+    from backend.stages.render import PICKS_SCHEMA_VERSION
+
+    target_iso = d.isoformat()
+    target_file = _DATA_DIR / f"picks_{target_iso}.json"
+
+    with PIPELINE_RUN_LOCK:
+        if target_file.exists() and _file_schema_version(target_file) >= PICKS_SCHEMA_VERSION:
+            log.info(
+                "Catchup: picks_%s.json already generated while waiting on lock — skipping duplicate run.",
+                target_iso,
+            )
+            try:
+                return json.loads(target_file.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
+        log.info("Backfilling pipeline for %s...", target_iso)
+        use_bhavcopy = (
+            _os.environ.get("DEMO_MODE", "0") != "1"
+            and _os.environ.get("DATA_SOURCE", "bhavcopy").lower() == "bhavcopy"
+            and _os.environ.get("STOCKYA_BHAVCOPY_AUTO", "1").strip().lower() not in ("0", "false", "no", "off", "")
+        )
+        with daily_run_log(target_iso, fresh=True):
+            if use_bhavcopy:
+                from backend.bhavcopy_fetch import offline_session
+                with offline_session(target_iso):
+                    return run_universe(today_iso=target_iso)
+            return run_universe(today_iso=target_iso)
 
 
 def _run_weekly() -> dict:

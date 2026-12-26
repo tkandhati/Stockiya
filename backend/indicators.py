@@ -536,11 +536,14 @@ def norm_slope(y: pd.Series, n: Optional[int] = None) -> Optional[float]:
     if len(series) < 3:
         return None
     arr = series.to_numpy(dtype=float)
-    x = np.arange(len(arr), dtype=float)
-    slope = float(np.polyfit(x, arr, 1)[0])
+    m = len(arr)
     denom = float(np.mean(np.abs(arr)))
-    if denom == 0:
+    if denom == 0.0:
         return None
+    x = np.arange(m, dtype=float)
+    x_mean = (m - 1) * 0.5
+    x_var = m * (m * m - 1.0) / 12.0
+    slope = float(np.dot(x - x_mean, arr - float(arr.mean())) / x_var)
     return slope / denom
 
 
@@ -550,7 +553,7 @@ def norm_slope(y: pd.Series, n: Optional[int] = None) -> Optional[float]:
 
 def obv(close: pd.Series, volume: pd.Series) -> pd.Series:
     """Granville On-Balance Volume — cumulative signed-volume series."""
-    direction = close.diff().fillna(0).apply(lambda x: 1 if x > 0 else (-1 if x < 0 else 0))
+    direction = np.sign(close.diff().fillna(0.0))
     return (direction * volume).cumsum()
 
 

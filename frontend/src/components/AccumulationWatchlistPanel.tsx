@@ -21,11 +21,9 @@ export function AccumulationWatchlistPanel({
 }: {
   watchlist: AccumulationWatchlistSnapshot
 }) {
+  const [showTable, setShowTable] = useState(false)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
-  const [showDrops, setShowDrops] = useState(
-    (watchlist.dropped_today?.length ?? 0) > 0 ||
-      (watchlist.failed_buys_today?.length ?? 0) > 0,
-  )
+  const [showDrops, setShowDrops] = useState(false)
 
   const toggle = (sym: string) =>
     setExpanded((prev) => ({ ...prev, [sym]: !prev[sym] }))
@@ -36,20 +34,27 @@ export function AccumulationWatchlistPanel({
   const minDays = watchlist.min_watch_days ?? 10
 
   return (
-    <section className="mt-10">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex items-start gap-3">
+    <section className="mt-10 border-t border-slate-200 pt-7">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-slate-50/70 px-4 py-3.5">
+        <button
+          type="button"
+          onClick={() => setShowTable((v) => !v)}
+          className="flex items-start gap-3 text-left"
+        >
           <span className="mt-1 h-5 w-1 flex-shrink-0 rounded-full bg-amber-500" />
           <div>
-            <h2 className="flex items-center gap-2 text-lg font-bold text-slate-900">
+            <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
               <Eye className="h-4 w-4 text-amber-600" />
-              Accumulation Watchlist ({stats.active_total})
+              Daily Accumulation Watchlist ({stats.active_total})
+              <span className="rounded-md border border-slate-300 bg-white px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-600">
+                {showTable ? 'Hide ▾' : 'Show ▸'}
+              </span>
             </h2>
             <p className="mt-0.5 font-mono text-xs text-slate-500">
-              52w pos &le; 80% · 60d base &le; 28% · MA50&gt;MA150 · Min {minDays}d before BUY · Click row for metrics
+              Upcoming bases (not BUYs yet) · Min {minDays}d before BUY · 60d base &le; 28% · MA50&gt;MA150
             </p>
           </div>
-        </div>
+        </button>
 
         {/* Numeric summary pills */}
         <div className="flex flex-wrap items-center gap-2 font-mono text-xs font-semibold">
@@ -57,7 +62,7 @@ export function AccumulationWatchlistPanel({
             <CheckCircle2 className="h-3.5 w-3.5" />
             {stats.armed_for_breakout} armed (&ge;{minDays}d)
           </span>
-          <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-700">
+          <span className="rounded-full bg-slate-200/80 px-2.5 py-1 text-slate-700">
             {stats.building_base} building
           </span>
           {stats.added_today > 0 && (
@@ -81,8 +86,8 @@ export function AccumulationWatchlistPanel({
         </div>
       </div>
 
-      {/* Active watchlist table (minimal numeric columns; click row for full metrics) */}
-      {active.length > 0 ? (
+      {/* Active watchlist table (collapsed by default so BUYs stay front and center) */}
+      {showTable && (active.length > 0 ? (
         <div className="mt-4 overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
           <table className="min-w-full divide-y divide-slate-200 text-sm">
             <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500">
@@ -215,7 +220,7 @@ export function AccumulationWatchlistPanel({
         <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 font-mono text-xs text-slate-600">
           0 early bases currently on Watchlist.
         </div>
-      )}
+      ))}
 
       {/* Dropped / Failed BUY audit strip */}
       {showDrops && drops.length > 0 && (

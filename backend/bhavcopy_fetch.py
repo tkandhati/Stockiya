@@ -114,9 +114,10 @@ def lookback_days() -> int:
 
     Floored at 320 (~220 trading bars) so the pipeline's 200d MA / OBV-90d /
     ADV50 keep full lookback (see backend/stages/ingest.py MIN_BARS=200 /
-    FULL_LOOKBACK_BARS=260). Default 400 gives ~275 bars with margin.
+    FULL_LOOKBACK_BARS=260). Default 450 (~310 bars / ~64 weeks) matches Yahoo's
+    lookback and keeps Weekly 52-week percentiles full across cold-start replay.
     """
-    return max(320, _envi("STOCKYA_BHAVCOPY_LOOKBACK_DAYS", 400))
+    return max(320, _envi("STOCKYA_BHAVCOPY_LOOKBACK_DAYS", 450))
 
 
 # --------------------------------------------------------------------------- #

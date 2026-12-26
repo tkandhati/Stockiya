@@ -73,7 +73,7 @@ export function PicksPage() {
           </div>
         )}
 
-        {/* Watchlist-First Persistent Mode (default) */}
+        {/* Watchlist-First Persistent Mode (default): BUYs first, Watchlist collapsed below */}
         {data && accumWatchlist && (
           <>
             <ActiveBuysPanel
@@ -82,8 +82,8 @@ export function PicksPage() {
               maxHoldDays={accumWatchlist.max_hold_days ?? 250}
               replayedDates={accumWatchlist.replayed_dates ?? []}
             />
-            <AccumulationWatchlistPanel watchlist={accumWatchlist} />
             {weeklyAccum && <WeeklyAccumulationPanel weekly={weeklyAccum} />}
+            <AccumulationWatchlistPanel watchlist={accumWatchlist} />
           </>
         )}
 

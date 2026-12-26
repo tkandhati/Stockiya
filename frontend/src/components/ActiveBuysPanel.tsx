@@ -33,6 +33,31 @@ export function ActiveBuysPanel({
   const safeCount = activeBuys.filter((b) => b.entry_status === 'safe_entry').length
   const missedCount = activeBuys.length - safeCount
 
+  if (activeBuys.length === 0) {
+    return (
+      <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3">
+        <div className="flex items-center gap-2.5">
+          <span className="h-4 w-1 flex-shrink-0 rounded-full bg-emerald-500" />
+          <TrendingUp className="h-4 w-4 text-emerald-600" />
+          <h2 className="text-sm font-bold text-slate-900">
+            Daily Active BUYs (0)
+          </h2>
+          <span className="font-mono text-xs text-slate-500">
+            · Confirmed Strong-Base breakouts appear here &amp; persist up to 1y ({maxHoldDays}d)
+          </span>
+        </div>
+        {replayedDates.length > 0 && (
+          <span
+            className="rounded-full bg-sky-100 px-2.5 py-0.5 font-mono text-xs font-semibold text-sky-800"
+            title={`Replayed EOD dates: ${replayedDates.join(', ')}`}
+          >
+            +{replayedDates.length}d replayed
+          </span>
+        )}
+      </section>
+    )
+  }
+
   return (
     <section>
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -41,7 +66,7 @@ export function ActiveBuysPanel({
           <div>
             <h2 className="flex items-center gap-2 text-lg font-bold text-slate-900">
               <TrendingUp className="h-4 w-4 text-emerald-600" />
-              Active BUYs ({activeBuys.length})
+              Daily Active BUYs ({activeBuys.length})
             </h2>
             <p className="mt-0.5 font-mono text-xs text-slate-500">
               Persistent up to 1y ({maxHoldDays}d) · Safe band &le; +{safeBandPct}% · 3m–1y milestones +25% / +50% · Stage-4 exit alerts · Click row for metrics
@@ -70,8 +95,7 @@ export function ActiveBuysPanel({
         </div>
       </div>
 
-      {activeBuys.length > 0 ? (
-        <div className="mt-4 overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
+      <div className="mt-4 overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
           <table className="min-w-full divide-y divide-slate-200 text-sm">
             <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500">
               <tr>
@@ -238,11 +262,6 @@ export function ActiveBuysPanel({
             </tbody>
           </table>
         </div>
-      ) : (
-        <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 font-mono text-xs text-slate-600">
-          0 active BUYs. Confirmed Strong-Base Watchlist promotions stay here across months until structural invalidation or {maxHoldDays}d (1y) completion.
-        </div>
-      )}
     </section>
   )
 }

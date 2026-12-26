@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -247,6 +248,11 @@ def _log_gate_breakdown(results: list[PipelineResult]) -> None:
 
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("orchestrator")
+
+# Single-flight lock shared by `middleware/picks.py` and `backend/catchup.py`
+# so startup catch-up and browser `/api/picks` never stack two concurrent
+# 350-stock scans or overwrite stateful watchlist/weekly JSON out of order.
+PIPELINE_RUN_LOCK = threading.Lock()
 
 # Raised 3 -> 5 on 2026-08-03 so the extra genuine pre-breakout bases that the
 # BR-relief reweight now lifts over tau (see pipeline.TRIGGER_BR_SHRINK_FRAC)
@@ -1212,43 +1218,38 @@ def run_universe(
     # from .flow_interest import build_watchlist
     # watchlist = build_watchlist()
 
-    # Section 2 — Pullback Re-Entry Setups (owner ask, 2026-09-19). The
-    # impulse -> volume-dry-up pullback -> breakout strategy, evaluated on
-    # PREVIOUS picks that still show persisted interest (accumulation continuity,
-    # not raw volume size). PRESENTATION/MONITORING ONLY: reads portfolio.csv +
-    # the same required-interval OHLCV already fetched, never touches selection/
-    # score/rank/sizing/exits. Reversible via STOCKYA_PULLBACK_SETUPS=0.
-    # See backend/pullback_setups.py.
-    try:
-        from .pullback_setups import build_pullback_setups
-        pullback_setups = build_pullback_setups(today_iso)
-        if pullback_setups:
-            log.info(
-                "  [Phase 4/4] Pullback re-entry setups: %d previous pick(s) with "
-                "persisted interest evaluated",
-                len(pullback_setups),
-            )
-    except Exception:
-        log.exception("build_pullback_setups failed")
-        pullback_setups = []
+    # Section 2 — legacy Pullback Re-Entry Setups & tiled dashboard.
+    # Skipped in default watchlist_mode (legacy UI panels were pruned 2026-12-21);
+    # still runs unchanged if STOCKYA_ACCUM_WATCHLIST=0 restores legacy mode.
+    pullback_setups = []
+    section2_dashboard = None
+    if not watchlist_mode:
+        try:
+            from .pullback_setups import build_pullback_setups
+            pullback_setups = build_pullback_setups(today_iso)
+            if pullback_setups:
+                log.info(
+                    "  [Phase 4/4] Pullback re-entry setups: %d previous pick(s) with "
+                    "persisted interest evaluated",
+                    len(pullback_setups),
+                )
+        except Exception:
+            log.exception("build_pullback_setups failed")
+            pullback_setups = []
 
-    # Section 2 — tiled monitoring dashboard over the recent-picks cohort (owner
-    # ask, 2026-10-02): top-5 leaderboards by volume (15/30/45/60d) + delivery +
-    # accumulation + most-recommended, plus past-learnings tiles. Presentation-
-    # only, same cohort/OHLCV as the setups table. See backend/section2_dashboard.py.
-    try:
-        from .section2_dashboard import build_section2
-        section2_dashboard = build_section2(today_iso)
-        if section2_dashboard:
-            log.info(
-                "  [Phase 4/4] Section-2 dashboard: cohort=%d, %d tiles, %d learning(s)",
-                section2_dashboard.get("cohort_size", 0),
-                len(section2_dashboard.get("tiles", [])),
-                len(section2_dashboard.get("learnings", [])),
-            )
-    except Exception:
-        log.exception("build_section2 failed")
-        section2_dashboard = None
+        try:
+            from .section2_dashboard import build_section2
+            section2_dashboard = build_section2(today_iso)
+            if section2_dashboard:
+                log.info(
+                    "  [Phase 4/4] Section-2 dashboard: cohort=%d, %d tiles, %d learning(s)",
+                    section2_dashboard.get("cohort_size", 0),
+                    len(section2_dashboard.get("tiles", [])),
+                    len(section2_dashboard.get("learnings", [])),
+                )
+        except Exception:
+            log.exception("build_section2 failed")
+            section2_dashboard = None
 
     # Readiness badges + "show all 5" main list (owner ask, 2026-08-25). The
     # router above already classified every pick; here we STAMP that verdict onto
