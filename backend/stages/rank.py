@@ -38,6 +38,7 @@ layer (backend/flow_interest.py). Do NOT re-add a deal term to the score.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Optional
 
 import pandas as pd
@@ -49,6 +50,7 @@ from ..indicators import (
     effort_vs_result_ok,
     ma_stack_aligned,
     obv,
+    obv_norm_slope_pct,
     obv_slope_pct,
     stealth_demand_ratio,
     volume_spike_event,
@@ -104,10 +106,42 @@ EXCLUDE_DAY0_EXIT_WATCH: bool = True    # tunable
 EXCLUDE_LATE_ENTRY: bool = True         # tunable
 
 # Final quality boundary. [CS] remains a soft stage so near-misses stay visible,
-# but the actual buy list should not contain a stock moving more than ~3% ATR
-# per day. This is deliberately below CS's broad 5.5% analysis ceiling.
+# but the core buy list stays calm at <= 3.0% ATR per day (1.0% account risk).
 EXCLUDE_HIGH_VOLATILITY: bool = True    # tunable
-MAX_PICK_ATR_PCT: float = 3.0           # tunable
+MAX_PICK_ATR_PCT: float = 3.0           # tunable — core lane ceiling (1% risk)
+
+# High-volatility lane (2026-12-11): admits confirmed composite survivors
+# (S >= COMPOSITE_TAU) with 3.0% < ATR <= HIGH_VOL_ATR_PCT_MAX (below CS's 5.5%
+# ceiling), tagged `volatility_lane="high_vol"` so hypothesis.py halves account
+# risk to 0.5% (cushioning NSE mid/small-cap gap-through risk). NEVER applied to
+# `rank_lead_fallback` (lead_watch stays strictly <= 3.0% ATR).
+# Reversible via STOCKYA_HIGH_VOL_LANE=0 or HIGH_VOL_LANE_ENABLED=False.
+HIGH_VOL_LANE_ENABLED: bool = True      # tunable
+HIGH_VOL_ATR_PCT_MAX: float = 5.0       # tunable — high-vol lane ceiling (0.5% risk)
+
+
+# Breakout trigger confirmation bonus (2026-12-11): confirmed [BR] breakouts
+# lose dry-up bonuses (stealth_demand / AC) on the breakout candle itself, which
+# let unconfirmed coils systematically outrank genuine breakouts for Top-N slots.
+# Adding +1 bonus when [BR] passes today prioritizes confirmed triggers without
+# excluding any pre-breakout coil. Reversible via STOCKYA_BR_RANK_BONUS=0.
+BONUS_BR_CONFIRMED_ENABLED: bool = True  # tunable
+
+
+def _br_rank_bonus_enabled() -> bool:
+    if not BONUS_BR_CONFIRMED_ENABLED:
+        return False
+    return os.environ.get("STOCKYA_BR_RANK_BONUS", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def _high_vol_lane_enabled() -> bool:
+    if not HIGH_VOL_LANE_ENABLED:
+        return False
+    return os.environ.get("STOCKYA_HIGH_VOL_LANE", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
 
 # The composite is intentionally tolerant of one weak soft leg, but a volume-
 # accumulation strategy must still show accumulation somewhere. Accept either
@@ -173,6 +207,7 @@ def rank_survivors(
     survivors: list[PipelineResult],
     *,
     top_n: int = TOP_N,
+    allow_high_vol_lane: Optional[bool] = None,
 ) -> list[PipelineResult]:
     """Compute confirmation scores and select the top N.
 
@@ -234,10 +269,10 @@ def rank_survivors(
         if df is not None and ma_stack_aligned(df["Close"]):
             bonuses_fired.append("MA stack 50>150>200")
 
-        # 2. OBV-90d slope
+        # 2. OBV-90d slope (zero-crossing-safe normalized regression slope)
         if df is not None:
             obv_series = obv(df["Close"], df["Volume"])
-            slope = obv_slope_pct(obv_series, 90)
+            slope = obv_norm_slope_pct(obv_series, 90)
             if slope is not None and slope >= BONUS_OBV_90D_MIN:
                 bonuses_fired.append(f"OBV-90d {slope:+.1f}% >= {BONUS_OBV_90D_MIN}%")
 
@@ -291,6 +326,13 @@ def rank_survivors(
                     f"{sd['ratio']:.1f}x in dry-up)"
                 )
 
+        # 8. Breakout trigger confirmed today ([BR]). Keeps confirmed breakouts
+        # ahead of unconfirmed coils in Top-N even though the breakout candle
+        # naturally ends the pre-breakout volume dry-up.
+        _br_sr = stages.get("BR")
+        if _br_rank_bonus_enabled() and _br_sr is not None and _br_sr.passed:
+            bonuses_fired.append("Breakout trigger confirmed today ([BR])")
+
         bonus_count = len(bonuses_fired)
         confirmation = margin + BONUS_WEIGHT * bonus_count
 
@@ -301,6 +343,7 @@ def rank_survivors(
         # analysis error or short history.
         entry_timing = "unknown"
         weinstein_stage = ""
+        ma_30w_slope_pct = None
         # Money-flow oscillators (Chaikin CMF 21d/60d, A/D-line 30d slope,
         # price-vs-VWAP) the volume-signature ALREADY computes on this same frame.
         # The ranker previously read only entry_timing/weinstein_stage off `_vs`
@@ -313,6 +356,7 @@ def rank_survivors(
             _vs = compute_volume_signals(df, r.symbol)
             entry_timing = getattr(_vs, "entry_timing", "unknown") or "unknown"
             weinstein_stage = getattr(_vs, "weinstein_stage", "") or ""
+            ma_30w_slope_pct = getattr(_vs, "ma_30w_slope_pct", None)
             money_flow = {
                 "cmf_21d": getattr(_vs, "cmf_21d", None),
                 "cmf_60d": getattr(_vs, "cmf_60d", None),
@@ -321,6 +365,10 @@ def rank_survivors(
             }
         except Exception:
             log.exception("rank: volume-signature timing failed for %s", r.symbol)
+        if ma_30w_slope_pct is None:
+            _lt_sr = stages.get("LT")
+            if _lt_sr is not None and isinstance(_lt_sr.features, dict):
+                ma_30w_slope_pct = _lt_sr.features.get("ma150_slope_pct")
 
         # Day-0 coherence: would this setup IMMEDIATELY trip the exit monitor?
         # Same rules/thresholds the positions page uses (distribution-day cluster,
@@ -341,6 +389,20 @@ def rank_survivors(
             except Exception:
                 log.exception("rank: day-0 exit-watch failed for %s", r.symbol)
 
+        _cs_atr_raw = ((stages.get("CS").features or {}) if stages.get("CS") else {}).get("atr_pct")
+        try:
+            _cs_atr = float(_cs_atr_raw) if _cs_atr_raw is not None else None
+        except (TypeError, ValueError):
+            _cs_atr = None
+        _is_high_vol = _cs_atr is not None and _cs_atr > MAX_PICK_ATR_PCT
+        _vol_lane = "high_vol" if _is_high_vol else "core"
+        _hv_note = (
+            f"High-volatility lane (ATR {_cs_atr:.2f}% > {MAX_PICK_ATR_PCT:.1f}%): "
+            "sized at 0.5% account risk to cushion overnight gap-through risk."
+            if _is_high_vol
+            else None
+        )
+
         r.confirmation_score = round(confirmation, 4)
         r.confirmation_components = {
             "gate_margin_sum": round(margin, 4),
@@ -350,8 +412,11 @@ def rank_survivors(
             "early_accumulation": early_accum,
             "entry_timing": entry_timing,
             "weinstein_stage": weinstein_stage,
+            "ma_30w_slope_pct": ma_30w_slope_pct,
             "day0_exit_watch": day0_exit_watch,
             "money_flow": money_flow,
+            "volatility_lane": _vol_lane,
+            "high_vol_note": _hv_note,
         }
 
     # ---- Sort + select ----
@@ -361,7 +426,8 @@ def rank_survivors(
     # ("missed"), optionally already-run ("late"), and anything that would trip
     # the exit monitor on day 0. If this leaves fewer than top_n we present FEWER
     # (honest) rather than backfill with a name we'd immediately sell.
-    actionable, excluded = _partition_selectable(survivors)
+    use_hv = _high_vol_lane_enabled() if allow_high_vol_lane is None else bool(allow_high_vol_lane)
+    actionable, excluded = _partition_selectable(survivors, allow_high_vol_lane=use_hv)
     if excluded:
         log.info(
             "rank: excluded %d setup(s) from top-%d: %s", len(excluded), top_n,
@@ -377,6 +443,62 @@ def rank_survivors(
             # fallback below overrides the winner it promotes to "lead_watch".
             r.confirmation_components.setdefault("selection_tier", "confirmed")
 
+    return selected
+
+
+def score_promoted_survivors(
+    promoted: list[PipelineResult],
+    *,
+    top_n: int = TOP_N,
+) -> list[PipelineResult]:
+    """Score & rank stocks already vetted and promoted by the Accumulation Watchlist.
+
+    Reuses `rank_survivors`'s exact confirmation scoring, volume-signature read
+    (`entry_timing`, `weinstein_stage`, `ma_30w_slope_pct`, `money_flow`), and
+    `volatility_lane` tagging, while skipping the single-day `[AC]`/OBV-180d
+    re-veto (the Watchlist already verified >=5 sessions of clean base
+    accumulation, so today's breakout volume surge cannot self-cannibalize
+    the base). Stage-4 `"missed"`, `day0_exit_watch`, and `ATR > 5.0%` safety
+    checks still apply as defense-in-depth.
+    """
+    if not promoted:
+        return []
+    # Populate confirmation_score + confirmation_components using the same scorer
+    # (temporarily letting all promoted candidates score without dropping them
+    # on single-day AC/late).
+    rank_survivors(list(promoted), top_n=len(promoted), allow_high_vol_lane=True)
+
+    safe: list[PipelineResult] = []
+    for r in promoted:
+        comps = r.confirmation_components or {}
+        if EXCLUDE_MISSED_ENTRY and comps.get("entry_timing") == "missed":
+            r.selected = False
+            r.rank = None
+            continue
+        if EXCLUDE_DAY0_EXIT_WATCH and comps.get("day0_exit_watch"):
+            r.selected = False
+            r.rank = None
+            continue
+        stages = r.stage_results or {}
+        cs = stages.get("CS")
+        atr_raw = ((cs.features or {}) if cs else {}).get("atr_pct")
+        try:
+            atr_val = float(atr_raw) if atr_raw is not None else None
+        except (TypeError, ValueError):
+            atr_val = None
+        if atr_val is not None and atr_val > HIGH_VOL_ATR_PCT_MAX:
+            r.selected = False
+            r.rank = None
+            continue
+        safe.append(r)
+
+    safe.sort(key=lambda x: x.confirmation_score, reverse=True)
+    selected = safe[:top_n]
+    for rank_idx, r in enumerate(selected, start=1):
+        r.selected = True
+        r.rank = rank_idx
+        if isinstance(r.confirmation_components, dict):
+            r.confirmation_components["selection_tier"] = "confirmed"
     return selected
 
 
@@ -402,7 +524,7 @@ def rank_lead_fallback(
         return None
     floor = LEAD_FALLBACK_MIN_COMPOSITE if min_composite is None else min_composite
 
-    ranked = rank_survivors(list(hard_survivors), top_n=1)
+    ranked = rank_survivors(list(hard_survivors), top_n=1, allow_high_vol_lane=False)
     if not ranked:
         return None
     lead = ranked[0]
@@ -437,12 +559,18 @@ def _partition_volume_universe(
     return eligible, excluded
 
 
-def _selection_veto_reason(r: PipelineResult) -> Optional[str]:
+def _selection_veto_reason(
+    r: PipelineResult,
+    *,
+    allow_high_vol_lane: bool = False,
+) -> Optional[str]:
     """Why this survivor must NOT be surfaced as a buy today, or None if it may.
 
     Pure — reads only confirmation_components (entry_timing / day0_exit_watch),
     so it is unit-testable without OHLCV and fail-open on missing data. Honors
-    the EXCLUDE_* switches.
+    the EXCLUDE_* switches. When `allow_high_vol_lane=True` and the candidate
+    cleared `COMPOSITE_TAU`, ATR up to `HIGH_VOL_ATR_PCT_MAX` is admitted into
+    the half-risk high-volatility lane (never for below-tau fallback leads).
     """
     comps = getattr(r, "confirmation_components", None) or {}
     et = comps.get("entry_timing")
@@ -465,7 +593,15 @@ def _selection_veto_reason(r: PipelineResult) -> Optional[str]:
         and atr_pct is not None
         and atr_pct > MAX_PICK_ATR_PCT
     ):
-        return f"high volatility: ATR/price {atr_pct:.2f}% > {MAX_PICK_ATR_PCT:.1f}%"
+        comp_score = float(getattr(r, "composite_score", 0.0) or 0.0)
+        hv_admitted = (
+            allow_high_vol_lane
+            and comp_score >= COMPOSITE_TAU
+            and atr_pct <= HIGH_VOL_ATR_PCT_MAX
+        )
+        if not hv_admitted:
+            cap = HIGH_VOL_ATR_PCT_MAX if (allow_high_vol_lane and comp_score >= COMPOSITE_TAU) else MAX_PICK_ATR_PCT
+            return f"high volatility: ATR/price {atr_pct:.2f}% > {cap:.1f}%"
 
     # Fail open for legacy/minimal callers that did not run [AC]. The live and
     # backtest chains always include it, so their complete context is held to
@@ -481,13 +617,15 @@ def _selection_veto_reason(r: PipelineResult) -> Optional[str]:
 
 def _partition_selectable(
     survivors: list[PipelineResult],
+    *,
+    allow_high_vol_lane: bool = False,
 ) -> tuple[list[PipelineResult], list[tuple[PipelineResult, str]]]:
     """Split survivors into (actionable, excluded[(result, reason)]) for top-N
     selection. Pure; see _selection_veto_reason for the rules."""
     actionable: list[PipelineResult] = []
     excluded: list[tuple[PipelineResult, str]] = []
     for r in survivors:
-        reason = _selection_veto_reason(r)
+        reason = _selection_veto_reason(r, allow_high_vol_lane=allow_high_vol_lane)
         if reason:
             excluded.append((r, reason))
         else:

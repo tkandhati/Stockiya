@@ -193,6 +193,53 @@ def _funnel_block(funnel: dict) -> list[str]:
     return lines
 
 
+def _watchlist_block(wl: Optional[dict], limit: int = 10) -> list[str]:
+    """Compact summary of the Early-Accumulation Watchlist (active + drops)."""
+    if not wl or not isinstance(wl, dict):
+        return []
+    stats = wl.get("stats") or {}
+    active = (wl.get("active") or [])[:limit]
+    dropped = wl.get("dropped_today") or []
+    lines = [
+        "## Early-Accumulation Watchlist",
+        "",
+        (
+            f"Active: **{stats.get('active_total', len(active))}** "
+            f"(armed >= {wl.get('min_watch_days', 5)}d: **{stats.get('armed_for_breakout', 0)}**) · "
+            f"Added today: {stats.get('added_today', 0)} · "
+            f"Dropped today: {stats.get('dropped_today', 0)} · "
+            f"Promoted to BUY: **{stats.get('promoted_today', 0)}**"
+        ),
+    ]
+    if active:
+        lines.extend([
+            "",
+            "| Symbol | Days | Status | Price | Pivot (20d) | To Pivot | Support | 52w % | OBV-20d | Score |",
+            "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for row in active:
+            sym = _clean(str(row.get("symbol") or "?"))
+            st = "ARMED" if row.get("armed") else "building"
+            px = f"{row['current_price']:.1f}" if isinstance(row.get("current_price"), (int, float)) else "—"
+            piv = f"{row['pivot_high']:.1f}" if isinstance(row.get("pivot_high"), (int, float)) else "—"
+            dist = f"{row['distance_to_pivot_pct']:+.1f}%" if isinstance(row.get("distance_to_pivot_pct"), (int, float)) else "—"
+            sup = f"{row['support_floor']:.1f}" if isinstance(row.get("support_floor"), (int, float)) else "—"
+            p52 = f"{row['pos_52w_pct']:.0f}%" if isinstance(row.get("pos_52w_pct"), (int, float)) else "—"
+            o20 = f"{row['obv_20d']:+.1f}%" if isinstance(row.get("obv_20d"), (int, float)) else "—"
+            sc = f"{row['watch_score']:.0f}" if isinstance(row.get("watch_score"), (int, float)) else "—"
+            lines.append(
+                f"| **{sym}** | {row.get('days_watched', 1)}d | {st} | {px} | {piv} | {dist} | {sup} | {p52} | {o20} | {sc} |"
+            )
+    if dropped:
+        lines.append("")
+        drop_txt = ", ".join(
+            f"{_clean(str(d.get('symbol') or '?'))} ({d.get('reason_label') or d.get('reason')})"
+            for d in dropped[:8]
+        )
+        lines.append(f"_Dropped today:_ {drop_txt}")
+    return lines
+
+
 def _demand_30d_block(rows: Optional[list[dict]], limit: int = 10) -> list[str]:
     """Compact table of top stocks building volume accumulation for 30-day demand."""
     if not rows:
@@ -231,6 +278,7 @@ def build_summary_md(
     picks: list[dict],
     closest: Optional[dict] = None,
     top_demand_30d: Optional[list[dict]] = None,
+    accumulation_watchlist: Optional[dict] = None,
 ) -> str:
     """Build the ~1–3 KB markdown summary. Pure and deterministic."""
     regime = regime or {}
@@ -263,6 +311,11 @@ def build_summary_md(
             "Nothing cleared the composite threshold — capital preserved for "
             "the next real signal."
         )
+
+    wl_lines = _watchlist_block(accumulation_watchlist)
+    if wl_lines:
+        lines.append("")
+        lines.extend(wl_lines)
 
     demand_lines = _demand_30d_block(top_demand_30d)
     if demand_lines:
@@ -304,6 +357,7 @@ def summarize_live(
     closest: Optional[dict] = None,
     data_health: Optional[dict] = None,
     top_demand_30d: Optional[list[dict]] = None,
+    accumulation_watchlist: Optional[dict] = None,
 ) -> Path:
     """Called by the orchestrator with in-scope run objects. Computes the rich
     per-gate funnel from ``results`` and writes the file. Best-effort: the
@@ -340,6 +394,7 @@ def summarize_live(
         picks=visible_picks,
         closest=closest,
         top_demand_30d=top_demand_30d,
+        accumulation_watchlist=accumulation_watchlist,
     )
     return write_summary(today_iso, md)
 

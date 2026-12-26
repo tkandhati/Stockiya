@@ -27,11 +27,17 @@ from typing import Optional
 # Tunable constants — every dial is a one-line edit
 # --------------------------------------------------------------------------- #
 
-ACCOUNT_RISK_PCT: float = 0.01       # tunable — 1 % of account per trade
+ACCOUNT_RISK_PCT: float = 0.01       # tunable — 1 % of account per trade (core lane)
+HIGH_VOL_ACCOUNT_RISK_PCT: float = 0.005  # tunable — 0.5 % of account (high-vol >3% ATR lane)
 STOP_PCT: float = 0.08                # tunable — 8 % hard-stop FLOOR below entry
 T1_PCT: float = 0.08                  # tunable — fixed-mode first target (= 1R at 8%)
 T2_PCT: float = 0.16                  # tunable — fixed-mode second target (= 2R at 8%)
 LADDER_T1_FRACTION: float = 0.50      # tunable — fraction sold at T1
+RUNNER_FRACTION: float = 0.25         # tunable — fraction kept as trailing runner when enabled
+RUNNER_TRAIL_RULE: str = (
+    "After T1 (+1R) stop moves to break-even; after T2 (+2R) raise stop on runner "
+    "to T1 (+1R) and trail on AVWAP breakdown / OBV-90d distribution flip."
+)
 
 # Volatility-adaptive stop (PRINCIPLES §3): stop = max(STOP_PCT, ATR_STOP_MULT ×
 # ATR20/close). Only engaged when the caller supplies `atr_pct` (a FRACTION, e.g.
@@ -57,6 +63,8 @@ class PositionPlan:
     risk_amount: float            # realised currency at risk (shares * per_share_risk)
     risk_pct_of_account: float    # realised fraction of account
     notes: list[str]
+    shares_runner: int = 0
+    runner_trail_rule: Optional[str] = None
 
     def as_dict(self) -> dict:
         return {
@@ -68,6 +76,8 @@ class PositionPlan:
             "shares_total": self.shares_total,
             "shares_at_t1": self.shares_at_t1,
             "shares_at_t2": self.shares_at_t2,
+            "shares_runner": self.shares_runner,
+            "runner_trail_rule": self.runner_trail_rule,
             "risk_amount": round(self.risk_amount, 2),
             "risk_pct_of_account": round(self.risk_pct_of_account * 100, 3),
             "notes": list(self.notes),
@@ -87,6 +97,7 @@ def size_position(
     atr_stop_mult: float = ATR_STOP_MULT,
     t1_r_mult: float = T1_R_MULT,
     t2_r_mult: float = T2_R_MULT,
+    runner_fraction: float = 0.0,
 ) -> PositionPlan:
     """Compute the position plan for one trade.
 
@@ -151,8 +162,26 @@ def size_position(
             f"{account_value:.0f} at {risk_pct*100:.2f}% risk"
         )
 
-    shares_at_t1 = int(round(shares_total * ladder_t1_fraction))
-    shares_at_t2 = shares_total - shares_at_t1
+    shares_runner = 0
+    runner_rule: Optional[str] = None
+    if runner_fraction > 0 and shares_total >= 2:
+        # Share-count-aware runner split: guarantees shares_at_t1 + shares_at_t2 +
+        # shares_runner == shares_total and avoids rounding the runner to 0 on
+        # 2-3 share higher-priced NSE positions (e.g. Rs 3,000-5,000 stocks on
+        # a Rs 1L account).
+        shares_at_t1 = max(1, min(shares_total - 1, int(round(shares_total * ladder_t1_fraction))))
+        rem = shares_total - shares_at_t1
+        if shares_total >= 4:
+            shares_runner = min(rem, max(1, int(round(shares_total * runner_fraction))))
+        else:
+            shares_runner = 1
+        shares_at_t2 = rem - shares_runner
+        runner_rule = RUNNER_TRAIL_RULE
+    else:
+        shares_at_t1 = int(round(shares_total * ladder_t1_fraction))
+        shares_at_t2 = shares_total - shares_at_t1
+        if runner_fraction > 0 and shares_total == 1:
+            notes.append("trailing runner requires >= 2 shares; single share exits at T2")
 
     # Realised risk is slightly under the budget due to integer rounding;
     # never over.
@@ -162,12 +191,20 @@ def size_position(
     )
 
     if shares_total > 0:
-        notes.append(
-            f"buy {shares_total} shares at {entry:.2f}; "
-            f"sell {shares_at_t1} at T1 {t1:.2f}, "
-            f"{shares_at_t2} at T2 {t2:.2f}; "
-            f"stop {stop:.2f}"
-        )
+        if shares_runner > 0:
+            notes.append(
+                f"buy {shares_total} shares at {entry:.2f}; "
+                f"sell {shares_at_t1} at T1 {t1:.2f}, "
+                f"{shares_at_t2} at T2 {t2:.2f}, "
+                f"trail {shares_runner} runner; stop {stop:.2f}"
+            )
+        else:
+            notes.append(
+                f"buy {shares_total} shares at {entry:.2f}; "
+                f"sell {shares_at_t1} at T1 {t1:.2f}, "
+                f"{shares_at_t2} at T2 {t2:.2f}; "
+                f"stop {stop:.2f}"
+            )
         notes.append(
             f"risk: {realised_risk:.2f} = {realised_risk_pct*100:.2f}% of account "
             f"(target {risk_pct*100:.2f}%)"
@@ -182,6 +219,8 @@ def size_position(
         shares_total=shares_total,
         shares_at_t1=shares_at_t1,
         shares_at_t2=shares_at_t2,
+        shares_runner=shares_runner,
+        runner_trail_rule=runner_rule,
         risk_amount=realised_risk,
         risk_pct_of_account=realised_risk_pct,
         notes=notes,

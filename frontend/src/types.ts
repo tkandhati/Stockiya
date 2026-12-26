@@ -182,6 +182,10 @@ export interface Pick {
   // the confirmation threshold (lead_note explains it). Absent on older payloads.
   selection_tier?: 'confirmed' | 'lead_watch' | null
   lead_note?: string | null
+  volatility_lane?: 'core' | 'high_vol' | string | null
+  high_vol_note?: string | null
+  regime_caution_note?: string | null
+  watchlist_origin?: WatchlistOrigin | null
   trace_id?: string | null
   company?: string | null
   sector?: string | null
@@ -739,6 +743,317 @@ export interface PickFollowupRow {
   why: string
 }
 
+export interface WatchlistOrigin {
+  added_date: string
+  added_price: number
+  days_watched: number
+  trigger_kind: 'breakout' | 'pocket_pivot' | string
+  support_floor: number
+  pivot_high?: number | null
+  added_pos52?: number | null
+  added_vs_ma150?: number | null
+  vol_ratio_50?: number | null
+  watch_score?: number | null
+}
+
+export interface TechnicalMetrics {
+  close?: number | null
+  ma20?: number | null
+  ma50?: number | null
+  ma50_slope_pct?: number | null
+  ma150?: number | null
+  vs_ma50_pct?: number | null
+  vs_ma150_pct?: number | null
+  ma150_slope_pct?: number | null
+  pos_52w_pct?: number | null
+  ret_30d_pct?: number | null
+  ret_180d_pct?: number | null
+  range_20d_pct?: number | null
+  base60_depth_pct?: number | null
+  lo60?: number | null
+  higher_low_60d?: boolean | null
+  atr_pct?: number | null
+  hi20?: number | null
+  lo20?: number | null
+  off_hi20_pct?: number | null
+  vol_ratio_50?: number | null
+  vol_5_50?: number | null
+  ut_ratio?: number | null
+  obv_20d?: number | null
+  obv_90d?: number | null
+  ud_20d?: number | null
+  cmf_21d?: number | null
+  ad_30d?: number | null
+  ewm_10?: number | null
+  avwap_90?: number | null
+  avwap_90_slope?: number | null
+  rs_60d?: number | null
+  rs_120d?: number | null
+  delivery_pct?: number | null
+  delivery_trend?: string | null
+  flags?: {
+    hr: boolean
+    dv: boolean
+    ltv: boolean
+    mf: boolean
+    ac: boolean
+    cs: boolean
+    br: boolean
+    pp: boolean
+    sb?: boolean
+  }
+}
+
+export interface WeeklyExitAlert {
+  tier: 'intact' | 'weakening' | 'exit_alert' | string
+  reason?: string | null
+  reason_label: string
+  week_ending?: string | null
+  weak_below_10w_streak?: number
+  below_30w_streak?: number
+  dist_weeks_6w?: number
+}
+
+export interface WeeklyMetrics {
+  close?: number | null
+  ma10?: number | null
+  ma30?: number | null
+  vs_ma10_pct?: number | null
+  vs_ma30_pct?: number | null
+  ma10_slope_pct?: number | null
+  ma30_slope_pct?: number | null
+  hi13w_prev?: number | null
+  off_hi13w_pct?: number | null
+  off_hi52w_pct?: number | null
+  base12_depth_pct?: number | null
+  higher_low_12w?: boolean | null
+  wks_above_ma30_8?: number | null
+  rs_13w?: number | null
+  rs_26w?: number | null
+  prior_rng4w_pct?: number | null
+  rng4w_pctile?: number | null
+  rng4w_over_watr?: number | null
+  watr_pct?: number | null
+  vol_ratio_med10?: number | null
+  vol_pctile52?: number | null
+  w_cloc?: number | null
+  weekly_pp?: boolean
+  ud_10w?: number | null
+  cmf_10w?: number | null
+  obv_10w?: number | null
+  obv_20w?: number | null
+  avwap_26w?: number | null
+  avwap_26w_sl?: number | null
+  dist_weeks_6w?: number
+  med_turn_cr?: number | null
+  weekly_delivery_pct?: number | null
+  weekly_delivery_prior_med?: number | null
+  weekly_delivery_sessions?: number | null
+}
+
+export interface WeeklyActiveBuyRow {
+  symbol: string
+  company?: string | null
+  sector?: string | null
+  promoted_week: string
+  trigger_price: number
+  current_price: number
+  pct_from_trigger: number
+  peak_pct?: number | null
+  weeks_active: number
+  support_floor: number
+  ceiling_13w?: number | null
+  review_zone_20?: number | null
+  review_zone_25?: number | null
+  review_zone_30?: number | null
+  review_zone_50?: number | null
+  entry_status: 'safe_entry' | 'missed_early_entry' | string
+  alert?: WeeklyExitAlert | null
+  exit_alert_week?: string | null
+  score?: number | null
+  last_week_ending?: string | null
+  metrics?: WeeklyMetrics | null
+}
+
+export interface WeeklyWatchRow {
+  symbol: string
+  company?: string | null
+  sector?: string | null
+  week_ending: string
+  current_price: number
+  ceiling_13w?: number | null
+  off_ceiling_pct?: number | null
+  support_floor?: number | null
+  rng4w_pctile?: number | null
+  ud_10w?: number | null
+  score?: number | null
+  metrics?: WeeklyMetrics | null
+}
+
+export interface WeeklyExitRecord {
+  symbol: string
+  company?: string | null
+  sector?: string | null
+  promoted_week?: string | null
+  exit_week: string
+  weeks_held: number
+  trigger_price?: number | null
+  exit_price?: number | null
+  return_pct?: number | null
+  reason?: string | null
+  reason_label?: string | null
+}
+
+export interface WeeklyAccumulationSnapshot {
+  completed_week_ending?: string | null
+  current_week_in_progress?: boolean
+  pocket_pivot_enabled?: boolean
+  base_floor_guard_enabled?: boolean
+  exit_model?: 'stage4_e3' | 'legacy_e2' | string
+  max_hold_weeks?: number
+  safe_entry_band_pct?: number
+  active_buys: WeeklyActiveBuyRow[]
+  watch: WeeklyWatchRow[]
+  recent_exits: WeeklyExitRecord[]
+  replayed_weeks?: string[]
+  stats: {
+    active_buys_total: number
+    intact_count: number
+    weakening_count: number
+    exit_alert_count: number
+    watch_total: number
+    new_buys_this_week: number
+  }
+}
+
+export interface PersistentActiveBuyRow {
+  symbol: string
+  company?: string | null
+  sector?: string | null
+  promoted_date: string
+  trigger_price: number
+  trigger_kind: 'breakout' | 'pocket_pivot' | string
+  added_date: string
+  added_price: number
+  days_watched: number
+  days_since_promotion: number
+  current_price: number
+  pct_from_trigger: number
+  peak_pct_since_trigger?: number | null
+  entry_status: 'safe_entry' | 'missed_early_entry' | string
+  flow_status: 'intact' | 'selling_warning' | string
+  support_floor: number
+  base60_floor?: number | null
+  base60_depth_pct?: number | null
+  invalidation_floor?: number | null
+  safe_entry_max?: number | null
+  review_zone_20?: number | null
+  review_zone_25?: number | null
+  review_zone_30?: number | null
+  review_zone_50?: number | null
+  pivot_high?: number | null
+  watch_score?: number | null
+  avwap_90?: number | null
+  rs_60d?: number | null
+  rs_120d?: number | null
+  obv_20d?: number | null
+  obv_90d?: number | null
+  cmf_21d?: number | null
+  delivery_pct?: number | null
+  delivery_trend?: string | null
+  weekly_exit_alert?: WeeklyExitAlert | null
+  metrics?: TechnicalMetrics | null
+}
+
+export interface WatchlistActiveRow {
+  symbol: string
+  company?: string | null
+  sector?: string | null
+  added_date: string
+  added_price: number
+  current_price?: number | null
+  since_added_pct?: number | null
+  days_watched: number
+  armed?: boolean
+  pivot_high?: number | null
+  distance_to_pivot_pct?: number | null
+  support_floor: number
+  pos_52w_pct?: number | null
+  vs_ma150_pct?: number | null
+  atr_pct?: number | null
+  range_20d_pct?: number | null
+  base60_depth_pct?: number | null
+  higher_low_60d?: boolean | null
+  obv_20d?: number | null
+  obv_90d?: number | null
+  cmf_21d?: number | null
+  avwap_90?: number | null
+  rs_60d?: number | null
+  rs_120d?: number | null
+  higher_low?: boolean
+  delivery_pct?: number | null
+  delivery_trend?: string | null
+  watch_score?: number | null
+  metrics?: TechnicalMetrics | null
+}
+
+export interface WatchlistDropRow {
+  symbol: string
+  company?: string | null
+  sector?: string | null
+  source?: 'watchlist' | 'active_buy' | string
+  added_date?: string | null
+  promoted_date?: string | null
+  dropped_date: string
+  days_watched: number
+  added_price?: number | null
+  drop_price?: number | null
+  change_pct?: number | null
+  reason: string
+  reason_label: string
+}
+
+export interface AccumulationWatchlistSnapshot {
+  date: string
+  min_watch_days: number
+  max_watch_days: number
+  max_hold_days?: number
+  strong_base_guard_enabled?: boolean
+  safe_entry_band_pct?: number
+  active_buys?: PersistentActiveBuyRow[]
+  active: WatchlistActiveRow[]
+  promoted_today: (WatchlistOrigin & {
+    symbol: string
+    company?: string | null
+    sector?: string | null
+    promoted_date: string
+    entry_price: number
+  })[]
+  dropped_today: WatchlistDropRow[]
+  failed_buys_today?: WatchlistDropRow[]
+  recent_drops: WatchlistDropRow[]
+  recent_failed_buys?: WatchlistDropRow[]
+  replayed_dates?: string[]
+  stats: {
+    active_buys_total?: number
+    safe_entry_count?: number
+    missed_entry_count?: number
+    failed_buys_today?: number
+    replayed_sessions?: number
+    active_total: number
+    armed_for_breakout: number
+    building_base: number
+    added_today: number
+    dropped_today: number
+    promoted_today: number
+    closest_to_pivot?: {
+      symbol: string
+      distance_to_pivot_pct?: number | null
+      pivot_high?: number | null
+    } | null
+  }
+}
+
 export interface PicksResponse {
   date: string
   generated_at: string
@@ -757,6 +1072,10 @@ export interface PicksResponse {
   pick_followup?: PickFollowupRow[]
   // Section 2 — Pullback Re-Entry Setups on previous picks with persisted interest.
   pullback_setups?: PullbackSetupRow[]
+  // Stateful Early-Accumulation Watchlist (Qualify -> Track -> Drop -> Promote to BUY).
+  accumulation_watchlist?: AccumulationWatchlistSnapshot | null
+  // Parallel Weekly Self-Normalized Accumulation Engine + 2-Tier E2 Alert Pilot.
+  weekly_accumulation?: WeeklyAccumulationSnapshot | null
   // Section 2 — tiled monitoring dashboard over the recent-picks cohort.
   section2_dashboard?: Section2Dashboard
 }

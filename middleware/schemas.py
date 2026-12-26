@@ -26,6 +26,8 @@ class PricePlanDTO(BaseModel):
     shares_total: int
     shares_at_t1: int
     shares_at_t2: int
+    shares_runner: int = 0
+    runner_trail_rule: Optional[str] = None
     risk_amount: float
     risk_pct_of_account: float
     notes: list[str] = []
@@ -43,6 +45,7 @@ class ExitScheduleDTO(BaseModel):
     day_45: ExitStepDTO
     day_90: ExitStepDTO
     day_180: ExitStepDTO
+    runner: Optional[ExitStepDTO] = None
 
 
 class ConfirmationDTO(BaseModel):
@@ -86,6 +89,10 @@ class Pick(BaseModel):
     # the confirmation threshold. `lead_note` carries the watch-grade explanation.
     selection_tier: Optional[str] = None
     lead_note: Optional[str] = None
+    volatility_lane: Optional[str] = None
+    high_vol_note: Optional[str] = None
+    regime_caution_note: Optional[str] = None
+    watchlist_origin: Optional[dict] = None
     trace_id: Optional[str] = None
     company: Optional[str] = None
     sector: Optional[str] = None
@@ -263,6 +270,14 @@ class PicksResponse(BaseModel):
     # accumulation, most-recommended) + past-learnings tiles. PRESENTATION ONLY,
     # additive. Untyped dict so inner keys pass through; None/absent when disabled.
     section2_dashboard: Optional[dict] = None
+    # Stateful Early-Accumulation Watchlist snapshot (2026-12-13):
+    # {date, min_watch_days, max_watch_days, active[], promoted_today[],
+    #  dropped_today[], recent_drops[], stats{}}. Untyped dict -> passes through.
+    accumulation_watchlist: Optional[dict] = None
+    # Parallel Weekly Self-Normalized Accumulation Engine + 2-Tier E2 Alert Pilot (2026-12-21):
+    # {completed_week_ending, current_week_in_progress, active_buys[], watch[],
+    #  recent_exits[], replayed_weeks[], stats{}}. Display/pilot only; never gates daily BUY.
+    weekly_accumulation: Optional[dict] = None
 
 
 # --------------------------------------------------------------------------- #

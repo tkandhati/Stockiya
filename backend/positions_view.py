@@ -94,6 +94,7 @@ def _read_portfolio() -> list[dict]:
 def _action_for(
     *, close: Optional[float], entry: float, stop: float, t1: float, t2: float,
     hit_t1: bool, days_held: int, shares_at_t1: int, shares_at_t2: int,
+    shares_runner: int = 0,
     trajectory_flip: bool = False,
     end_date_reached: bool = False,
     horizon_days: int = 0,
@@ -151,8 +152,22 @@ def _action_for(
             None,
         )
 
-    # 3. T2 hit — take profit (remaining shares).
+    # 3. T2 hit — take profit (full exit, or partial + trail runner leg).
     if t2 > 0 and close >= t2:
+        if shares_runner > 0:
+            if shares_at_t2 > 0:
+                msg = (
+                    f"T2 hit (close {close:.2f} >= T2 {t2:.2f}). "
+                    f"Sell {shares_at_t2} shares at T2; keep {shares_runner} runner "
+                    f"share(s) with stop raised to T1 ({t1:.2f}) and trail on volume exit-watch."
+                )
+            else:
+                msg = (
+                    f"T2 hit (close {close:.2f} >= T2 {t2:.2f}). "
+                    f"Keep {shares_runner} runner share(s) with stop raised to T1 "
+                    f"({t1:.2f}) and trail on volume exit-watch."
+                )
+            return ("exit_t2", msg, t1 if t1 > 0 else entry)
         return (
             "exit_t2",
             f"T2 hit (close {close:.2f} >= T2 {t2:.2f}). "

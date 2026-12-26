@@ -23,6 +23,7 @@ from backend.orchestrator import run_universe
 from backend.stages.render import PICKS_SCHEMA_VERSION
 from backend.trading_day import (
     classify_pre_pipeline,
+    latest_completed_trading_day_iso,
     load_previous_picks,
 )
 
@@ -56,28 +57,53 @@ def _offline_bhavcopy_auto() -> bool:
     return v.strip().lower() not in ("0", "false", "no", "off", "")
 
 
+def _refresh_nse_flow_best_effort() -> None:
+    """Best-effort refresh of NSE Delivery % (MTO) + Bulk/Block Deals on manual refresh.
+
+    Gracefully no-ops behind corporate firewalls or in DEMO_MODE so OHLCV scans
+    never fail when NSE endpoints are unreachable.
+    """
+    if os.environ.get("DEMO_MODE", "0") == "1":
+        return
+    try:
+        from backend.delivery import fetch_and_cache_delivery
+        fetch_and_cache_delivery(days=5)
+    except Exception:
+        log.debug("NSE delivery refresh skipped/failed (continuing with cached/OHLCV)")
+    try:
+        from backend.block_deals import fetch_and_cache_nse_deals
+        fetch_and_cache_nse_deals()
+    except Exception:
+        log.debug("NSE bulk/block deals refresh skipped/failed (continuing with cached/OHLCV)")
+
+
 def generate_picks(force: bool = False) -> PicksResponse:
     """Run the pipeline and persist results. Returns the validated DTO.
 
-    Serialized via ``_GEN_LOCK`` so overlapping HTTP requests share one run
-    instead of stacking duplicate 350-stock scans.
+    Works on ANY day of the week (weekday or weekend): on Sat/Sun targets the
+    most recent completed trading day (Friday) and replays all missed EOD
+    sessions inside `accumulation_watchlist.py` so zero Watchlist or BUY
+    transitions are ever lost.
     """
     global _LAST_GEN_MONO, _LAST_GEN_DATE
-    today = ist_today_iso()
+    raw_today = ist_today_iso()
+    today = latest_completed_trading_day_iso(raw_today)
     with _GEN_LOCK:
-        # If another request JUST completed a run for today while we waited on
-        # the lock, reuse its persisted file instead of re-running immediately.
+        # If another request JUST completed a run for effective trading day while
+        # we waited on the lock, reuse its persisted file instead of re-running.
         if not force and _LAST_GEN_DATE == today and (time.monotonic() - _LAST_GEN_MONO) < _MIN_REGEN_COOLDOWN_S:
             fresh = read_picks(today)
             if fresh and int(fresh.get("schema_version") or 0) >= PICKS_SCHEMA_VERSION:
                 log.info("Reusing just-generated picks for %s (within %.0fs cooldown)", today, _MIN_REGEN_COOLDOWN_S)
                 return PicksResponse(**fresh)
 
-        if force and delete_picks(today):
-            log.info("Refresh: deleted existing picks file for %s", today)
+        if force:
+            _refresh_nse_flow_best_effort()
+            if delete_picks(today):
+                log.info("Refresh: deleted existing picks file for %s", today)
         from backend.run_logger import daily_run_log
         with daily_run_log(today, fresh=True) as log_path:
-            log.info("Running orchestrator for %s (daily log -> %s)", today, log_path)
+            log.info("Running orchestrator for %s (opened on %s; daily log -> %s)", today, raw_today, log_path)
             if _offline_bhavcopy_auto():
                 from backend.bhavcopy_fetch import offline_session
                 with offline_session(today):
@@ -91,44 +117,40 @@ def generate_picks(force: bool = False) -> PicksResponse:
             else:
                 log.info(
                     "Non-trading day: preserving previous picks file (%s); "
-                    "not writing under today's key (%s).",
+                    "not writing under %s.",
                     response.get("date"), today,
                 )
         return PicksResponse(**response)
 
 
 def get_or_generate_picks() -> PicksResponse:
-    """Read the cached picks for today, or run the pipeline if missing/stale.
+    """Read cached picks for latest completed trading day, or generate on demand.
 
-    Freshness policy (backend/day_freshness.py):
-      * Before 16:00 IST — always regenerate on load so intraday data shows.
-      * 16:00 IST onward — if the day's file exists it is FROZEN and served
-        as-is (no recompute).
-      * No data for the day (holiday) — fall through to the previous working
-        day's file (below), never fabricating a snapshot.
-      * Manual refresh (POST /api/picks/refresh) bypasses this entirely via
-        generate_picks(force=True) — a full delete & recreate.
+    Any-day policy:
+      * Weekends (Sat/Sun) target Friday's completed EOD file; if missing (e.g.
+        server was off on Friday), generate it on demand (replaying missed days).
+      * Weekdays before 16:00 IST regenerate on load; 16:00 IST onward freeze.
+      * Manual refresh (POST /api/picks/refresh) always forces a fresh scan +
+        missed-session EOD replay via `generate_picks(force=True)`.
     """
-    today = ist_today_iso()
-    cached = read_picks(today)
+    raw_today = ist_today_iso()
+    effective_day = latest_completed_trading_day_iso(raw_today)
+    cached = read_picks(effective_day)
     cache_valid = bool(
         cached and int(cached.get("schema_version") or 0) >= PICKS_SCHEMA_VERSION
     )
+    pre = classify_pre_pipeline(raw_today)
+    if not pre.is_trading_day:
+        if cache_valid:
+            return PicksResponse(**cached)
+        # Weekend and Friday's picks file doesn't exist yet -> run once for Friday!
+        log.info(
+            "Weekend (%s %s) with no cached picks for %s — running catch-up scan.",
+            pre.weekday, raw_today, effective_day,
+        )
+        return generate_picks(force=False)
+
     if cache_valid and should_serve_cache():
         return PicksResponse(**cached)
-
-    pre = classify_pre_pipeline(today)
-    if not pre.is_trading_day:
-        prev = load_previous_picks(today)
-        if prev is not None:
-            log.info(
-                "Non-trading day (%s %s) — serving previous picks from %s.",
-                pre.weekday, today, prev.get("date"),
-            )
-            return PicksResponse(**prev)
-        log.info(
-            "Non-trading day (%s %s) with no prior picks; running pipeline "
-            "to render an empty response.", pre.weekday, today,
-        )
 
     return generate_picks()

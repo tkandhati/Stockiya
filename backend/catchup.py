@@ -57,11 +57,10 @@ def most_recent_friday(today: Optional[date] = None) -> date:
 
 
 def needs_nightly() -> bool:
-    """True if today's picks file is missing on a trading day."""
-    today = _ist_today()
-    if not is_trading_day(today):
-        return False
-    today_file = _DATA_DIR / f"picks_{today.isoformat()}.json"
+    """True if the latest completed trading day's picks file is missing (works on weekends too)."""
+    from backend.trading_day import latest_completed_trading_day_iso
+    eff = latest_completed_trading_day_iso(_ist_today().isoformat())
+    today_file = _DATA_DIR / f"picks_{eff}.json"
     return not today_file.exists()
 
 
@@ -77,15 +76,15 @@ def _file_schema_version(path: Path) -> int:
 
 
 def _default_catchup_max_days() -> int:
-    """Cap startup backfill days (default 1 = today only, prevents multi-hour
-    startup backfill storms when the app hasn't been opened for weeks).
-    Raise via STOCKYA_CATCHUP_MAX_DAYS=5..30 if you want historical catch-up.
+    """Cap startup backfill days (default 5 = 1 trading week, matching any-day
+    review; intermediate watchlist sessions also replay in-memory automatically).
+    Override via STOCKYA_CATCHUP_MAX_DAYS.
     """
     import os as _os
     try:
-        return max(1, int(float(_os.environ.get("STOCKYA_CATCHUP_MAX_DAYS", "1"))))
+        return max(1, int(float(_os.environ.get("STOCKYA_CATCHUP_MAX_DAYS", "5"))))
     except (TypeError, ValueError):
-        return 1
+        return 5
 
 
 def list_missing_trading_days(today: Optional[date] = None, max_lookback: Optional[int] = None) -> list[date]:
@@ -99,8 +98,10 @@ def list_missing_trading_days(today: Optional[date] = None, max_lookback: Option
     if max_lookback is None:
         max_lookback = _default_catchup_max_days()
     from backend.stages.render import PICKS_SCHEMA_VERSION
+    from backend.trading_day import latest_completed_trading_day_iso
 
     today = today or _ist_today()
+    eff_today = date.fromisoformat(latest_completed_trading_day_iso(today.isoformat()))
     files = sorted(_DATA_DIR.glob("picks_*.json"))
 
     # Find the most recent picks file date that ALSO matches current schema
@@ -117,30 +118,29 @@ def list_missing_trading_days(today: Optional[date] = None, max_lookback: Option
         break
 
     if last_date is None:
-        return [today] if is_trading_day(today) else []
+        return [eff_today]
 
     missing: list[date] = []
     cur = last_date + timedelta(days=1)
-    while cur <= today:
+    while cur <= eff_today:
         if is_trading_day(cur):
             missing.append(cur)
         cur += timedelta(days=1)
 
-    # Also re-run today's file if it exists but is stale-schema
-    todays_file = _DATA_DIR / f"picks_{today.isoformat()}.json"
+    # Also re-run effective trading day's file if it exists but is stale-schema
+    todays_file = _DATA_DIR / f"picks_{eff_today.isoformat()}.json"
     if (
-        is_trading_day(today)
-        and todays_file.exists()
+        todays_file.exists()
         and _file_schema_version(todays_file) < PICKS_SCHEMA_VERSION
-        and today not in missing
+        and eff_today not in missing
     ):
         log.info(
-            "Catchup: today's picks_%s.json is schema-v%d, current is v%d -- forcing re-run",
-            today.isoformat(),
+            "Catchup: picks_%s.json is schema-v%d, current is v%d -- forcing re-run",
+            eff_today.isoformat(),
             _file_schema_version(todays_file),
             PICKS_SCHEMA_VERSION,
         )
-        missing.append(today)
+        missing.append(eff_today)
 
     if len(missing) > max_lookback:
         missing = missing[-max_lookback:]

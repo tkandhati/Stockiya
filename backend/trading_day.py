@@ -32,7 +32,7 @@ import json
 import logging
 import re
 from dataclasses import asdict, dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
@@ -81,6 +81,18 @@ def today_iso_ist() -> str:
 
 def is_weekend(date_iso: str) -> bool:
     return parse_iso(date_iso).weekday() >= 5   # 5=Sat, 6=Sun
+
+
+def latest_completed_trading_day_iso(date_iso: Optional[str] = None) -> str:
+    """Return `date_iso` on Mon-Fri, or the immediately preceding Friday on Sat/Sun.
+
+    Lets any-day manual Refresh (including Saturday/Sunday) scan & replay through
+    the latest completed EOD trading session instead of stalling on weekends.
+    """
+    d = parse_iso(date_iso) if date_iso else parse_iso(today_iso_ist())
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.isoformat()
 
 
 def classify_pre_pipeline(date_iso: str) -> TradingDayVerdict:

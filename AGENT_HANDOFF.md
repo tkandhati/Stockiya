@@ -1,11 +1,57 @@
 # Agent Handoff
 
-Last updated: 2026-11-26 (v4 Bounded-Profile & Fast-Run Architecture)
+Last updated: 2026-12-25 (Strong-Base v2 3m–1y Positional Momentum & Weinstein Stage-4 E3 Exit Monitor)
 
 For proposals that have been analyzed but not shipped, see `WISHLIST.md`.
 For ideas parked pending trace evidence, see `ideas.md`.
+For durable evidence-graded learnings (`Concrete / Observation / To-be-watched`), see `learnings.md`.
 
-## Latest Change (2026-11-26) — Bounded-Profile Architecture (350 stocks, 1 file/stock, 30-day demand, 3-hour runtime fix)
+## Latest Change (2026-12-25) — Strong-Base v2 (3m–1y Momentum) & Weinstein Stage-4 `E3` Exit Monitor (all reversible)
+
+Owner ask: diagnose why ~80% of Aug–Sep 2026 `portfolio_weekly.csv` recommendations failed and upgrade Stockiya to catch **real 3-month to 1-year positional momentum from strong multi-month bases**. Full 82-stock autopsy + 4-year (`2022–2026`) 118-stock (`89` Top-350) out-of-time benchmark proof in `CHANGELOG.md → 2026-12-25` and `learnings.md`. Offline-verified: **346/346** backend unittest, **33/33** `scripts/test_pre_breakout_accuracy.py`, `compileall` clean, `frontend` `tsc -b && vite build` clean.
+
+1. **Daily Strong-Base v2 + 1-year (`250d`) positional lifecycle (`backend/accumulation_watchlist.py`):**
+   - `MIN_WATCH_DAYS` raised `5 → 10`; promotion now requires a clean 60-day base (`base60_depth_pct <= 28.0%`, `higher_low_60d`) and Stage-2 trend alignment (`MA50 > MA150` & `ma50_slope > 0%`), while preserving `pos52 <= 80%` (lifting it to `95%` failed OOS `2025–2026`). Reversible: `STOCKYA_STRONG_BASE_GUARD=0`.
+   - Active BUYs persist up to `250d` (`+25% / +50%` milestones), using `20d` floor invalidation only for days `<= 10` (`failed_breakout`) and structural `60d` base floor (`* 0.97`) + `< MA50` flow filter + `< 0.92 * MA150` thereafter.
+   - 4Y 6M proof (`n=76`): Win **`70.3% → 80.3%`**, Mean **`+11.2% → +14.9%`** (`+13.4%` excl top-1), `<=-15%` crashes **cut 72% (`9.3% → 2.6%`)**; untouched OOS `2025–2026` Win **`65.6% → 74.4%`**, Mean **`+6.3% → +8.4%`**.
+2. **Weinstein Stage-4 `E3` Exit Monitor & Weekly Base-Floor Guard (`backend/weekly_accumulation.py`, `backend/orchestrator.py`):**
+   - Extended Weekly horizon `26w → 52w` (`+25% / +50%` milestones). Demoted `weak_below_10wMA` / `1w_test_30wMA` to **AMBER (`weakening`)**; RED `exit_alert` fires only on `stage4_30w_rollover`, `3w_below_30w_obv_neg`, `2w_deep_below_30w`, or `stage3_dist_dump`. Reversible: `STOCKYA_STAGE4_POSITIONAL_EXIT=0` (restores legacy `E2`).
+   - Added Weekly base-floor integrity `wks_above_ma30_8 >= 6` (`STOCKYA_WEEKLY_BASE_FLOOR_GUARD=0` disables) and reused `^CNX100` `index_close` in `orchestrator.py` for read-only `rs_13w` / `rs_26w` + `base12_depth_pct` / `higher_low_12w` / `off_hi52w_pct`.
+   - 4Y Exit Proof vs Legacy `E2-26w`: Daily Strong-Base v2 Mean **`+7.3% → +21.5%`** (`+18.4%` excl top-1), 4Y 10-slot Port **`+69.0% → +107.7%`** (`MaxDD -13.1%`), OOS `2025–2026` Port **`+10.7% → +18.3%`**; Weekly `W-A + PP` Mean **`+7.0% → +15.3%`**, 4Y Port **`+64.8% → +83.6%`**.
+3. **3m–1y Numeric Frontend Panels (`frontend/src/`):** Updated `types.ts`, `PicksPage.tsx`, `ActiveBuysPanel.tsx`, `AccumulationWatchlistPanel.tsx`, `TechnicalMetricsDrawer.tsx`, and `WeeklyAccumulationPanel.tsx` with `+25% / +50%` milestones, `60d`/`12w` base depth & HL metrics, `RS-120d`/`RS-13w/26w`, `SB:1/0` flag, and Stage-4 exit labels.
+
+## Previous Change (2026-12-21) — Parallel Weekly Pilot (`W-A` + Weekly PP), Persistent Active BUYs, AVWAP-90 Guard & Dead-Code Pruning
+
+See `CHANGELOG.md → 2026-12-21` and `learnings.md` for full detail: shipped Base-Low `AVWAP-90` promotion guard (`STOCKYA_AVWAP_PROMO_GUARD=0`), Persistent Active BUY 4-state lifecycle (`SAFE_ENTRY` / `MISSED_EARLY_ENTRY` / `FAILED`) + any-day EOD causal replay, Parallel Weekly Self-Normalized Engine (`STOCKYA_WEEKLY_ENGINE=1`, `STOCKYA_WEEKLY_POCKET_PIVOT=1`) + true volume-weighted Weekly NSE Delivery % (display-only), clean numeric UI + click-to-inspect drawers, and pruned 24 legacy dead files.
+
+## Previous Change (2026-12-13) — Stateful Early-Accumulation Watchlist (`STOCKYA_ACCUM_WATCHLIST=1`)
+
+Owner ask: catch accumulation *early* (not late-stage profit-booking), okay to wait patiently, qualify into a persistent watchlist, drop failed/distributing bases, and promote only confirmed demand triggers to `Today's Picks`. Full detail & 30-stock non-CUPID multi-regime proof in `CHANGELOG.md → 2026-12-13`. Offline-verified: **344/344** backend unittest, **33/33** `scripts/test_pre_breakout_accuracy.py`, `compileall` clean, `frontend` `tsc -b && vite build` clean.
+
+1. **Stateful engine (`backend/accumulation_watchlist.py` → `data/accumulation_watchlist.json`):** qualifies early bases (`pos52 <= 80%`, `vs_ma150 in [-5%, +18%]`, `ret180 <= 40%`, `rng20 <= 14%`, `ATR <= 5%`, `ma150_slope >= -1.5%`, quiet/coiling + emerging positive 20d/90d flow), tracks up to `50` sessions (`MIN_WATCH_DAYS=5`), drops on structural invalidation (support break, 3d money-flow/delivery hysteresis, flow/MA150 failure, stale base), and promotes to BUY on confirmed non-climax (`1.25–3.5x` vol) breakout or early pocket-pivot near 20d high (`close > MA150`, `ma150_slope >= 0`, `OBV-20d/90d > 0`, `CMF >= 0`). Reversible via `STOCKYA_ACCUM_WATCHLIST=0`.
+2. **Pipeline & UI wiring (`orchestrator.py`, `rank.py`, `buy_readiness.py`, `hypothesis.py`, `data_archive.py`, `run_summary.py`, `middleware/schemas.py`, `frontend/src/components/AccumulationWatchlistPanel.tsx`, `PickCard.tsx`, `PicksPage.tsx`, `types.ts`):** `Today's Picks` now shows ONLY promoted BUY picks (zero unconfirmed coils / `lead_watch` clutter), while the live **Early-Accumulation Watchlist** table + collapsible **Dropped** audit strip render directly underneath on `/`.
+3. **Multi-regime benchmark (`scripts/benchmark_regimes.py --mode watchlist`):** walks forward the exact live watchlist state machine offline. On 30 non-CUPID real NSE stocks (2025–2026), improved win rate **40% → 71%**, stop-out **60% → 29%**, T2 **17% → 38%**, and `E[R]` **−0.20R → +0.46R** (`+0.44R` runner), with post-drop Med30 **−0.3%**.
+
+## Previous Change (2026-12-11) — Multi-Regime Structural Invariants & Anti-Overfitting Harness (all reversible)
+
+Full detail + 31-stock × 2-year multi-regime walk-forward proof (`n=141` events, `^CNX100` ON 54.5% / OFF 45.5%) in `CHANGELOG.md → 2026-12-11` and `learnings.md`. Offline-verified: **338/338** backend unittest, **33/33** `scripts/test_pre_breakout_accuracy.py`, `compileall` clean, `scripts/benchmark_regimes.py` clean.
+
+1. **Weinstein 150d-MA trend-floor guard** (`backend/stages/rank.py`, `backend/buy_readiness.py`): stashes `ma_30w_slope_pct` on `confirmation_components` and blocks Layer 1 Structure (`avoid`) whenever `ma_30w_slope_pct < lt_flow.MA150_SLOPE_MIN` (`0.0%`) — eliminating Stage-4 bounces above declining 150d MAs (`n=12`, `0%` T2, `-0.64R`). Reversible: `STOCKYA_MA150_FLOOR_GUARD=0`.
+2. **Zero-crossing-safe 30d OBV & A/D line + CMF/A-D coherence** (`backend/volume_signals.py`, `backend/smart_money.py`, `backend/buy_readiness.py`): migrated 30d OBV and 30d Chaikin A/D slopes to `obv_norm_slope_pct(..., 30)`, preferred `obv_90d_norm_slope_pct` in `smart_money.distribution_warning`, calibrated `AD_SLOPE_DISTRIBUTION_MAX=-25.0`, and prevented negative 30d A/D from contradicting a non-negative `CMF-21d >= 0` into false `avoid:distribution`.
+3. **Confirmed `[BR]` breakout rank priority** (`backend/stages/rank.py`): added `+1` confirmation bonus when `[BR]` passes today so confirmed breakouts outrank unconfirmed coils in Top-N. Reversible: `STOCKYA_BR_RANK_BONUS=0`.
+4. **Regime-CAUTION half-risk sizing** (`backend/stages/hypothesis.py`, `backend/orchestrator.py`, `middleware/schemas.py`): threads `regime_passed` into `build_pick_payload` and scales account risk by `0.5×` on Regime-OFF days (`^CNX100 <= 50d MA`) with `regime_caution_note` (honors owner's non-halt policy while enforcing "trade smaller"). Reversible: `STOCKYA_REGIME_HALF_RISK=0`.
+5. **Reusable offline benchmark & learnings log** (`scripts/benchmark_regimes.py`, `learnings.md`): zero-network multi-regime walk-forward CLI with automatic top-1 outlier exclusion; durable evidence log separating Concrete invariants from To-be-watched tunables (locked for `scripts/tune_weights.py`).
+
+## Earlier Same-Day Change (2026-12-11) — Multibagger-Capture & OBV Integrity Upgrades (all reversible)
+
+Full detail + empirical walk-forward proof in `CHANGELOG.md → 2026-12-11`. Offline-verified: **329/329** backend unittest, **33/33** `scripts/test_pre_breakout_accuracy.py`, `compileall` clean.
+
+1. **Zero-crossing-safe OBV-90d across all 3 decision sites** (`backend/stages/lt_flow.py`, `backend/volume_signals.py`, `backend/stages/rank.py`): replaced legacy `obv_slope_pct` (which inverted sign across zero on Stage-1→2 turnarounds) with `obv_norm_slope_pct`. Recalibrated `[LT]` to `OBV_90D_SLOPE_MIN=5.0` and `OBV_90D_MARGIN_SPAN=30.0`.
+2. **Healthy Stage-2 continuation resets** (`backend/volume_signals.py`): leaders with `pc180 > 35%` in `stage_2_advance` with norm `OBV-90d >= 5%`, `pc30 <= 22%`, `close <= +20%` above MA50, and active base/demand now classify as `"mid"` instead of `"late"` (preserving `stage_3_top`, negative-OBV distribution, and chase exclusions). Reversible: `STOCKYA_STAGE2_CONTINUATION=0`.
+3. **Half-risk high-volatility lane** (`backend/stages/rank.py`, `backend/stages/hypothesis.py`, `backend/position_sizer.py`, `middleware/schemas.py`): confirmed picks (`S >= τ`) with `3.0% < ATR <= 5.0%` (`HIGH_VOL_ATR_PCT_MAX=5.0`) enter `volatility_lane="high_vol"` at **`0.5%` account risk** (`HIGH_VOL_ACCOUNT_RISK_PCT=0.005`). `rank_lead_fallback` (`lead_watch`) remains strictly `<= 3.0%` ATR. Reversible: `STOCKYA_HIGH_VOL_LANE=0`.
+4. **Share-count-aware trailing runner leg** (`backend/position_sizer.py`, `backend/stages/hypothesis.py`, `backend/positions_view.py`, `middleware/schemas.py`): splits `50%` T1 / `25%` T2 / `25%` runner when `shares >= 4` (keeps `1` runner share when `2 <= shares < 4`; `0` on single share). At T2 hit, raises stop to `T1` and trails runner on volume exit-watch. Reversible: `STOCKYA_TRAILING_RUNNER=0`.
+
+## Previous Change (2026-11-26) — Bounded-Profile Architecture (350 stocks, 1 file/stock, 30-day demand, 3-hour runtime fix)
 
 Owner ask: eliminate the ~3-hour load time, build a daily volume-only profile for 350 stocks with bounded disk usage (1 file per stock + compact dated summaries + auto-archive/purge), digest/trash historical per-day traces, and focus on 30-day forward demand.
 

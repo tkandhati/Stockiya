@@ -1,5 +1,152 @@
 # Changelog
 
+## 2026-12-25 — Strong-Base v2 (3m–1y Positional Momentum) & Weinstein Stage-4 `E3` Exit Monitor
+
+Motivated by an empirical autopsy of 72 Aug–Sep 2026 `portfolio_weekly.csv` recommendations (`69.4%` stopped / `77.8%` negative) followed by a **4-year (`2022-12 → 2026-12`) 118-stock (`89` Top-350) real-NSE walk-forward benchmark** (next-session OPEN fills, `30 bps` RT cost, strict out-of-time `2022–2024` vs `2025–2026` + `[-top1]` outlier controls). Every behavioral upgrade is behind an env-var kill switch.
+
+### 1. Daily Strong-Base v2 + 1-Year (`250d`) Positional Lifecycle (`backend/accumulation_watchlist.py`)
+- **Strong-Base promotion guard (`STOCKYA_STRONG_BASE_GUARD=1`, `=0` restores v1):**
+  - Raised `MIN_WATCH_DAYS` from `5 → 10` (`LEGACY_MIN_WATCH_DAYS=5`, `COLD_START_LOOKBACK_BARS=35`).
+  - Added multi-month 60-day base structure checks at Watchlist → BUY promotion: `base60_depth_pct <= 28.0%`, `higher_low_60d` (`lo20 >= lo60 * 0.995`), and `MA50 > MA150` with rising `ma50_slope > 0%` (explicitly preserving `pos52 <= 80%`, which proved critical OOS in `2025–2026`).
+  - **4Y Top-350 Proof (6M hold, `n=76`):** Win **`70.3% → 80.3%`** (`80.0%` excl top-1), Med **`+8.0% → +10.5%`**, Mean **`+11.2% → +14.9%`** (`+13.4%` excl top-1), `<=-15%` crashes **cut 72% (`9.3% → 2.6%`)**; untouched OOS `2025–2026` Win **`65.6% → 74.4%`**, Mean **`+6.3% → +8.4%`**, `<=-15%` **`8.2% → 2.6%`**.
+- **1-Year (`250d`) positional Active BUY lifecycle:** Extended `ACTIVE_BUY_MAX_HOLD_DAYS` `90 → 250` (`+25% / +50%` milestones alongside `+20% / +30%`). First `10` sessions enforce tight `20d` base-floor invalidation (`failed_breakout`); after day `10`, switches to structural `60d` base floor (`base60_floor * 0.97`), requires `close < MA50` for distribution/flow eviction, and widens trend loss to `< 0.92 * MA150` so multi-month leaders survive routine index pullbacks.
+- Surfaced read-only `ma50_slope_pct`, `base60_depth_pct`, `lo60`, `higher_low_60d`, `rs_120d`, and `flags.sb` in `build_technical_metrics`.
+
+### 2. Weinstein Stage-4 `E3` Positional Exit Monitor & Weekly Base-Floor Integrity (`backend/weekly_accumulation.py`, `backend/orchestrator.py`)
+- **Weinstein Stage-4 `E3` Exit Monitor (`STOCKYA_STAGE4_POSITIONAL_EXIT=1`, `=0` restores legacy `E2`):** Extended `WEEKLY_MAX_HOLD_WEEKS` `26 → 52` (`1y`, `+25% / +50%` milestones). Demoted `weak_below_10wMA` and `1w_test_30wMA` from RED to **AMBER (`weakening`)** (fixing premature Oct-2026 shakeouts on `BOSCHLTD`, `ENGINERSIN`, `ZYDUSLIFE`); RED `exit_alert` now fires only on `stage4_30w_rollover` (`>=2w < 30w MA & ma30_sl <= 0`), `3w_below_30w_obv_neg`, `2w_deep_below_30w` (`< 0.94 * MA30 & CMF < 0`), or `stage3_dist_dump` (`>=3` dist wks in `6w < 10w MA & CMF < 0 & OBV20 < 0`).
+  - **4Y Proof vs Legacy `E2-26w`:** Daily Strong-Base v2 Mean **`+7.3% → +21.5%`** (`+18.4%` excl top-1), Med **`-1.1% → +7.2%`**, `>=+50%` **`2.4% → 16.2%`**, Avg Hold `13.7w → 31.7w`, 4Y 10-slot Port **`+69.0% → +107.7%`** (`MaxDD -13.1%`), OOS `2025–2026` Port **`+10.7% → +18.3%`**. Weekly `W-A + PP` Mean **`+7.0% → +15.3%`**, 4Y Port **`+64.8% → +83.6%`**.
+- **Weekly Base-Floor Integrity (`STOCKYA_WEEKLY_BASE_FLOOR_GUARD=1`, `=0` disables):** Requires `>= 6` of strictly prior `8` completed weeks `>= 30w MA` (`wks_above_ma30_8 >= 6`), improving 3m/6m/1y Mean and cutting worst 6m drawdown `-52.2% → -40.2%`.
+- Reused `^CNX100` `index_close` in `orchestrator.py` (zero extra network calls) to attach read-only `rs_13w`, `rs_26w`, `base12_depth_pct`, `higher_low_12w`, `wks_above_ma30_8`, and `off_hi52w_pct` to `WeeklyMetrics`.
+
+### 3. Clean Numeric 3m–1y Frontend Upgrades (`frontend/src/`)
+- Updated `types.ts`, `PicksPage.tsx`, `ActiveBuysPanel.tsx`, `AccumulationWatchlistPanel.tsx`, `TechnicalMetricsDrawer.tsx`, and `WeeklyAccumulationPanel.tsx` for 3m–1y positional framing (`250d` / `52w`, `+25% / +50%` milestones with fallback, `60d` / `12w` base depth & higher-low metrics, `MA50` slope, `RS-120d` / `RS-13w/26w`, `SB:1/0` flag, and Stage-4 exit labels).
+
+### 4. Verification & Learnings
+- Recorded full Aug–Sep autopsy, 4-year Strong-Base + Stage-4 proof, and explicitly rejected OOS failures (`pos52 > 80%`, `45/60` day count, hard Weekly `base12_depth`/`26w`/`RS` gates) in `learnings.md`.
+- **Verification:** `compileall` clean; **346/346** backend unit tests (`+3` new tests in `test_accumulation_watchlist.py` & `test_weekly_accumulation.py` covering Strong-Base v2, Stage-4 `E3`, Weekly base-floor guard, and all 3 kill switches), **33/33** `scripts/test_pre_breakout_accuracy.py`, frontend `tsc -b && vite build` clean (0 errors).
+
+## 2026-12-21 — Parallel Weekly Self-Normalized Accumulation Pilot (`W-A` + Weekly PP), 2-Tier `E2` Exit Alerts, Volume-Weighted Weekly NSE Delivery & Institutional Benchmark
+
+Shipped in parallel alongside the live Daily Early-Accumulation Watchlist (live Daily BUY rules are **unchanged** until live parallel tracking confirms superiority). Incorporates external engineering review controls: completed weeks only, strictly self-excluding weekly benchmarks, zero fixed `+12%` breakout-week cap, 2-tier advisory `E2` exit alerts, display-only volume-weighted weekly NSE delivery %, and next-session open + 30 bps cost-adjusted apples-to-apples benchmarking.
+
+### 1. Parallel Weekly Self-Normalized Engine + 2-Tier `E2` Exit Monitor (`backend/weekly_accumulation.py`)
+- **`to_completed_weeks`**: resamples daily OHLCV to Friday-ending weeks (`W-FRI`) and drops any partial Mon–Thu in-progress week (`current_week_in_progress=True`).
+- **Strictly self-excluding benchmarks (`compute_weekly_features`, `_prior_pctile`)**: excludes breakout week `w` from its own 13-week ceiling (`hi13w_prev`), prior 4-week range & 52-week tightness percentile (`rng4w_pctile <= 50` or `<= 2.3x` weekly ATR), 10-week median volume (`vol_med10`), 52-week volume percentile (`>= 70`), and 10-week max red-week volume (`weekly_pp`). Drops any fixed raw-% breakout-week cap. Toggleable via `STOCKYA_WEEKLY_ENGINE=0` and `STOCKYA_WEEKLY_POCKET_PIVOT=0`.
+- **2-Tier Pilot `E2` Volume-Weakening Alerts (`evaluate_weekly_exit_alert`, `evaluate_e2_for_ohlcv`)**:
+  - `intact` (green), `weakening` (amber: hold & review on 1st weak week `< 10w MA`, `2+` dist weeks in `6w`, or `< AVWAP-26w`), and `exit_alert` (red: review for exit next tradable session on `2w` weak close `< 10w MA`, close `< 30w MA`, `2w` negative CMF+OBV `< AVWAP-26w`, `3+` dist weeks in `6w` `< 10w MA`, or broken 4w base floor).
+  - Attached to both **Weekly Pilot Active BUYs** (`data/weekly_accumulation.json`, registered in `backend/data_archive.py`) and existing **Daily Persistent Active BUYs** (`weekly_exit_alert` in `backend/orchestrator.py`).
+
+### 2. True Volume-Weighted Weekly NSE Delivery % (`backend/delivery.py`)
+- Added `all_weekly_delivery_ratios(as_of_week_ending=None)` computing exact `sum(deliverable_qty) / sum(traded_qty) * 100` across each Friday-ending week's sessions (per NSE EOD CM spec) + strictly prior 10-week median. Surfaced **display-only** in the click-to-inspect weekly metrics drawer — **never vetoes a BUY**.
+
+### 3. Frontend Parallel Pilot Panel & E2 Badges (`frontend/src/`)
+- Added `WeeklyAccumulationPanel.tsx` (Weekly Active BUYs + collapsible Weekly Coils + collapsible E2 Exits + click-to-inspect `WeeklyMetricsDrawer` with display-only Weekly NSE Delivery %), wired into `PicksPage.tsx` and `middleware/schemas.py` (`PicksResponse.weekly_accumulation`).
+- Updated `ActiveBuysPanel.tsx` and `types.ts` to surface pilot `E2` `EXIT ALERT` / `WEAKENING` badges on live Daily Active BUYs.
+
+### 4. Institutional Apples-to-Apples Benchmark & Tests (`scripts/benchmark_weekly_vs_daily.py`, `backend/tests/test_weekly_accumulation.py`)
+- **Benchmark (111 unique real NSE stocks: 40 Winners + 32 Balanced + 39 Losers, `2025-01 → 2026-12-18`, next-session OPEN fills, 30 bps RT cost, frozen thresholds):**
+  - **Entry Comparison (Fixed 18w ~4m Hold):** `Daily v1` (`n=37`, Win `59.5%`, Med `+4.7%`, Mean `+4.2%`, Port `+9.4%`, `13/39` losers) vs `Weekly W-A + PP` (`n=34`, Win **`70.6%`** / **`79.3%`** mature, Med **`+6.2%`** / **`+9.0%`** mature, Mean **`+8.6%`** / **`+10.5%`** mature, Port **`+31.6%`**, `7/39` losers, `5/40` winners at `100%` 4m win). On `BALANCED30` alone, `Daily v1` led (`+24.0%` vs `+13.5%`), confirming parallel pilot deployment.
+  - **Exit Comparison (Identical `W-A + PP` Entries):** `4m + E2 Early` slashed `<= -15%` crashes `11.8% → 2.9%` (`18.9% → 0.0%` on Daily) and `PortDD -11.7% → -7.3%`; `E2 Trailing (26w)` lifted Mean `+8.6% → +12.3%` and Port `+31.6% → +47.1%` (`WINNER40` Med `+63.2%`, `2026` Port `+41.3%`, `0.0% <= -15%`).
+- **Verification:** `compileall` clean; **343/343** backend unit tests (`+6` in `test_weekly_accumulation.py`), **33/33** `scripts/test_pre_breakout_accuracy.py`, frontend `tsc -b && vite build` clean (0 errors).
+
+## 2026-12-21 — Aligned Volume-Accumulation Engine: AVWAP-90 Guard, Persistent Active BUYs, Any-Day Replay, Clean Numeric UI & Dead-Code Pruning
+
+Owner alignment (`/grill-me`, 2026-12-14 → 2026-12-21): *"pure deterministic mathematical volume-accumulation confirmation — no AI essays, no lagged data for data's sake; open any day of the week (weekday/weekend); real moves must stay live (Safe Entry / Missed Early Entry / Failed); 3–4 month positional framing (+20–30%); simple clean numeric UI with click-to-inspect metrics; permanently remove disabled legacy pages."*
+
+### 1. Verified pure volume-accumulation upgrade (`backend/accumulation_watchlist.py`)
+- **Benchmarked 16 pure OHLCV candidates** across 30 non-CUPID real NSE stocks (`2025-Apr → 2026-Dec`, exact `^CNX100` regime).
+- **Shipped:** Base-low 90-bar Anchored VWAP institutional cost-basis hold (`close >= avwap_90` and `avwap_90_slope >= 0%`, `PRINCIPLES §2.3`) at BUY promotion — lifted Win **71% → 74%**, Stop **29% → 26%**, T2 **38% → 42%**, `E[R]` **+0.46R → +0.54R**, Regime-OFF win **75% → 83%**. Reversible via `STOCKYA_AVWAP_PROMO_GUARD=0`.
+- **Rejected (kept out of gating):** `RS-60d >= 0%` vs Nifty 100 (dropped Win **71% → 65%**, `E[R]` `+0.46R → +0.37R`, 60d median `+5.9% → +1.9%` by killing quiet Stage-1 breakouts), `VCP r10/r30 <= 0.75`, and `AD-30d > 0`. `RS-60d` is surfaced read-only in the click-to-inspect technical metrics drawer (reusing `[RG]`'s `^CNX100` fetch).
+
+### 2. Persistent 4-State Lifecycle & Any-Day Multi-Session EOD Replay (`backend/accumulation_watchlist.py`, `backend/trading_day.py`, `middleware/picks.py`, `backend/catchup.py`, `backend/orchestrator.py`)
+- Upgraded `data/accumulation_watchlist.json` to schema v2 (backward-compatible with v1) with persistent **`active_buys`**:
+  - Promoted BUYs stay live across days/weeks tagged **`SAFE ENTRY`** (`<= +5%` vs trigger) or **`MISSED EARLY ENTRY`** (`> +5%` vs trigger), with live **`INTACT` / `SELLING WARNING`** flow check, **`support_floor` / `invalidation_floor`**, and **3–4mo `+20% / +30%` review levels**.
+  - Automatic failure eviction to `recent_drops` / `recent_failed_buys` on `failed_breakout` (`<=5d`), `failed_support`, `distribution_exit` (3d), `flow_reversal`, `trend_broken`, or `expired_horizon` (`90d`).
+- **Any-day causal EOD replay:** `update_watchlist_from_run` automatically replays up to `15` missed completed EOD sessions chronologically in-memory (zero extra network fetches). Added `latest_completed_trading_day_iso` so clicking **Refresh** or opening on Saturday/Sunday runs cleanly through Friday's completed EOD close + best-effort NSE Delivery % & Bulk/Block Deals refresh. Raised default `STOCKYA_CATCHUP_MAX_DAYS` from `1` → `5`.
+
+### 3. Clean Numeric UI with Click-to-Inspect Metrics (`frontend/src/`)
+- Added `ActiveBuysPanel.tsx` and shared `TechnicalMetricsDrawer.tsx` (structured numeric grid: Structure & Trend, Volume & Cost Basis, Accumulation Flow, and binary gate flags `HR/DV/LTV/MF/AC/CS/BR/PP` — zero AI prose).
+- Restored compact numeric `RegimeBanner.tsx` (`GREEN MARKET` / `RED MARKET · CAUTION`), simplified `AccumulationWatchlistPanel.tsx` & `PicksPage.tsx` (removed Section 2 clutter & short-term `+8%/+16%` flip targets from main flow).
+
+### 4. Legacy Dead-Code Pruning (24 files + 3 directories removed)
+- Permanently removed the 4 commented-out legacy pages (`BacktestPage`, `DataHealthPage`, `PositionsPage`, `PriceTrendPage`), 11 dead panels/components (`ClosestToFiringPanel`, `CoiledAccumulatorsPanel`, `DataHealthPill`, `DeliveryWeightedPicks`, `NotActionablePanel`, `PickFollowupTable`, `PositionCard`, `PullbackSetupsTable`, `Section2Dashboard`, `StrategyTabs`, `StrengthBar`), `frontend/src/features/price-trend/*`, `backend/price_trend/*`, `middleware/price_trend.py`, and `backend/tests/test_price_trend.py`.
+
+### Verification
+- `compileall` clean; **337/337** backend unit tests (`+4` in `test_accumulation_watchlist.py`), **33/33** `scripts/test_pre_breakout_accuracy.py`, `scripts/benchmark_regimes.py --mode watchlist` (`2/2`, `100%` win, `+1.31R`), and frontend `tsc -b && vite build` clean (0 errors).
+
+## 2026-12-13 — Option 1: Stateful Early-Accumulation Watchlist (`Qualify → Track → Drop → Promote to BUY`)
+
+Owner ask: *"all the stocks recommended mostly were distribution (profit booking) not accumulation ... option one: have a watchlist qualify and drop it and promote to buy; even 1/week is good, make it more accurate; main objective — catch it early, okay to wait."*
+
+### Root-cause diagnosis (139 non-CUPID real NSE events)
+- Median legacy pick was already **+50.1% off its 52w low** (80th percentile of 52w range, +21% over 6m, 88% already −4.2% below 20d high, 57% negative 20d CLV) — classic post-rally profit-booking caused by ranking bonuses (`MA 50>150>200`, `Top 90d RS`, `OBV-180d`) combined with surfacing unconfirmed `BR=False` coils (`85%` of picks, `66–70%` stop-out rate).
+
+### 1. Stateful Early-Accumulation Watchlist engine (`backend/accumulation_watchlist.py`)
+- Persists atomically to `data/accumulation_watchlist.json` (idempotent on same-day refreshes; `persist=False` in `DEMO_MODE=1`; registered in `backend/data_archive.py`).
+- **Qualify early (before the +50% profit-booking zone):** `close` within `[−5%, +18%]` of `MA150`, `MA150` slope `>= −1.5%`, `180d return <= +40%`, `52w range position <= 80%`, tight `20d range <= 14%`, `ATR <= 5.0%`, quiet/coiling tape (`vol_5/50 <= 0.85` or `[AC]`/`[CS]` pass), emerging positive flow (`OBV-20d > 0` or `UD-20d >= 1.10` or `EWM-10 > 0.05`, `OBV-90d >= 0`, `CMF-21d >= −0.05`), clean `[HR]`/money-flow, no weak NSE delivery churn. Anchors `support_floor` to base low (never ratchets down on slow bleeds). Cold-start seeding reads strictly prior bars (zero lookahead).
+- **Track patiently (`MIN_WATCH_DAYS=5`, `MAX_WATCH_DAYS=50`):** tracks `days_watched`, `armed` status, distance to 20d pivot, base floor, `OBV-20d`, `CMF-21d`, NSE delivery %, and 0–100 `watch_score`.
+- **Drop with explicit reason (`recent_drops` audit log):** `broke_support` (`close < support * 0.985`), `money_flow_dist` (3-session hysteresis so 1–2d shakeouts inside intact bases like `DIVISLAB` aren't dropped prematurely), `delivery_churn` (3-session weak delivery), `flow_turned_negative`, `ma150_falling` (`< −2%`), `below_ma150_floor`, `vol_blowout` (`ATR > 6%`), `ran_away_extended`, or `stale_base` (`>= 50d`).
+- **Promote → BUY (sole source of `Today's Picks` when enabled):** watched `>= 5` clean sessions + rising floor (`close > MA150` & `MA150 slope >= 0%`) + clean `[HR]/[DV]/[LTV]`/money-flow + `OBV-90d > 0` + `OBV-20d > 0` + `CMF >= 0` + `close <= +12% vs MA50` + anti-climax ignition candle (`up-day`, upper-40% close `>= 0.60`, `1.25x <= vol/ADV50 <= 3.5x`) firing either `[BR]` breakout or early `pocket_pivot` within `−2.5%` of 20d pivot & `>= MA20`. Reversible via `STOCKYA_ACCUM_WATCHLIST=0`.
+
+### 2. Orchestrator, ranker, buy-readiness, DTOs, summaries & UI
+- **`backend/orchestrator.py` & `backend/stages/rank.py`**: wires `update_watchlist_from_run` + `score_promoted_survivors` as Phase 2 when `STOCKYA_ACCUM_WATCHLIST=1`; eliminates unconfirmed coils and `lead_watch` fallbacks from `Today's Picks`; attaches `accumulation_watchlist` snapshot to `picks_<date>.json` and `backend/run_summary.py`.
+- **`backend/buy_readiness.py` & `backend/stages/hypothesis.py`**: threads `watchlist_origin` onto promoted picks and recognizes vetted watchlist `pocket_pivot` / `breakout` promotions in Layer 1 & Layer 3 while preserving all integrity, `MA150 >= 0`, and money-flow guards.
+- **`middleware/schemas.py` & `frontend/`**: added optional `watchlist_origin` (`Pick`) and `accumulation_watchlist` (`PicksResponse`); built `frontend/src/components/AccumulationWatchlistPanel.tsx` (active watchlist table with Armed/Building stage, Pivot, Support, 52w Pos, Flow, Delivery %, Score + collapsible Dropped audit strip) and updated `PickCard.tsx` and `PicksPage.tsx`.
+- **`scripts/benchmark_regimes.py`**: added `--mode watchlist` (default) alongside `--mode daily`.
+
+### Verification (real NSE multi-regime walk-forward + tests)
+- **30 non-CUPID real NSE stocks (2025-Apr → 2026-Dec, `^CNX100` regime):** Win rate **40% → 71%** (`+31 pp`), stop-out **60% → 29%**, T2 **17% → 38%**, `E[R]` **−0.20R → +0.46R** (`+0.44R` runner), Med30 **−1.4% → +4.1%**, Med60 **−1.7% → +5.9%**, post-drop Med30 **−0.3%** (`n=67`), catching `DIVISLAB` (`+36%` MFE), `BHARATFORG` (`+49%`), `BHEL` (`+25%`), `AUROPHARMA` (`+24%`), `TITAN` (`+21%`), `ABB` (`+19%`).
+- **`test_data/18months` (5 official NSE CSVs, `--mode watchlist`):** `2/2` promoted BUYs (`100%` win, `0%` stop, `+1.31R` std / `+1.26R` runner, Med30 `+13.3%`, Med60 `+16.2%`).
+- **Tests & Build:** **344/344** backend unit tests (`+6` in `backend/tests/test_accumulation_watchlist.py`), **33/33** `scripts/test_pre_breakout_accuracy.py`, `compileall` clean, frontend `tsc -b && vite build` clean.
+
+## 2026-12-11 — Broad Multi-Regime Structural Invariants, Anti-Overfitting Benchmark Harness & Durable Learnings
+
+Follow-up to the earlier 2026-12-11 multibagger upgrades, grounded in a **31-stock × ~380-session offline multi-regime walk-forward** (`n=141` real NSE events across 2025-Apr → 2026-Dec, paired with actual `^CNX100` 50d-MA regime history: 54.5% ON / 45.5% OFF) rather than any single stock or quarter. Offline-verified: **338/338** backend unit tests (`+9` in `backend/tests/test_structural_invariants.py`), **33/33** `scripts/test_pre_breakout_accuracy.py`, `compileall` clean, and `scripts/benchmark_regimes.py` smoke-verified on `test_data/18months` with zero warnings. All behavioral changes are reversible via env vars.
+
+### 1. Universal Weinstein 150-day MA floor guard (`backend/stages/rank.py`, `backend/buy_readiness.py`)
+- Multi-regime audit showed entries with a declining 150d MA (`ma150_slope < 0`, `n=12` across 7 sectors & all 4 periods) had **25% win rate, 75% stop-out, 0% T2, `E[R] = -0.64R`, Med60 `-5.5%`** (vs `ma150_slope >= 0`: `43%` win, `19%` T2, `+0.55R` better; `BUY` with `MA150 >= 0`: `54%` win, `38%` T2, `+0.58R`). Because `[LT]` is soft and `_weinstein_stage` mapped `close > MA150 & slope < -1% & pc30 >= 0` to `"undefined"`, bear-market bounces above falling 150d MAs bypassed both `[LT]` and `buy_readiness`.
+- `rank.py` now stashes `ma_30w_slope_pct` (from `_vs` / `[LT]` fallback, zero recompute) on `confirmation_components`; `buy_readiness._assess_structure` fails Layer 1 Structure when `ma_30w_slope_pct < lt_flow.MA150_SLOPE_MIN` (`0.0%`). Reversible via `STOCKYA_MA150_FLOOR_GUARD=0`.
+
+### 2. Zero-crossing-safe 30d OBV & 30d Chaikin A/D line + CMF/A-D coherence (`backend/volume_signals.py`, `backend/smart_money.py`, `backend/buy_readiness.py`)
+- Migrated remaining legacy cumulative ratios in `volume_signals.py` (`obv_slope` 30d and `ad_slope` 30d) to zero-crossing-safe `obv_norm_slope_pct(..., 30)` (fixed 5 live A/D sign flips in the 31-stock audit) and updated `smart_money.distribution_warning` to prefer `obv_90d_norm_slope_pct` over legacy `obv_90d_slope_pct`.
+- Calibrated `smart_money.AD_SLOPE_DISTRIBUTION_MAX = -25.0` for the normalized 30d regression scale and added CMF/A-D coherence in both `smart_money.py` and `buy_readiness.py`: when `CMF-21d >= 0` (net buying at the close over the last 21 sessions), A/D-line slope alone does not contradict CMF into a false `avoid:distribution`. Rescued `n=19` non-CUPID false-avoid setups (`58%` win, `37%` T2, `+0.27R`, Med30 `+4.8%`) while keeping true distribution (`n=27`, `-0.23R`, `11%` T2) blocked.
+
+### 3. Confirmed `[BR]` breakout ranking priority (`backend/stages/rank.py`)
+- Added Bonus #8 (`"Breakout trigger confirmed today ([BR])"`) in `rank_survivors` so confirmed `[BR]` breakouts aren't systematically outranked for Top-N slots by unconfirmed coils (`BR=False`, which retain `AC` + `stealth_demand` bonuses while breakouts end the dry-up). Reversible via `STOCKYA_BR_RANK_BONUS=0`.
+
+### 4. Regime-CAUTION honest half-risk sizing (`backend/stages/hypothesis.py`, `backend/orchestrator.py`, `middleware/schemas.py`)
+- Threads `regime_passed=regime.passed` from `orchestrator.py` into `build_pick_payload`. When `regime_passed is False` (`^CNX100 <= 50d MA`) and `STOCKYA_REGIME_HALT=0`, preserves the owner's 2026-08-31 non-halt policy while enforcing Stockiya's own `"trade smaller"` caution banner by scaling account risk by `REGIME_OFF_RISK_MULT=0.5` (`1.0% → 0.5%` core; `0.5% → 0.25%` high-vol) and emitting `regime_caution_note` (added to `Pick` DTO). Halved Regime-OFF account drag (`-10.11% → -5.06%`) across all 4 periods. Reversible via `STOCKYA_REGIME_HALF_RISK=0`.
+
+### 5. Anti-overfitting governance infrastructure (`scripts/benchmark_regimes.py`, `learnings.md`)
+- Added reusable strictly-offline multi-regime walk-forward harness `scripts/benchmark_regimes.py` (reads NSE Quote-Equity CSVs, standard OHLCV CSVs, or Yahoo JSONs; slices by verdict, volatility lane, Regime ON/OFF, half-year period, and automatically runs an anti-outlier check excluding the top-1 winner).
+- Created `learnings.md` using `.agents/skills/weekly-learn/SKILL.md`'s `Concrete / Observation / To-be-watched` taxonomy — including explicitly documenting rejected hypotheses (e.g. `[AC]` prior-base fallback, which added `n=14` noisy events at `29%` win / `-0.32R`) and parameters locked against hand-tuning until `data/traces/outcomes.jsonl` ripens for `scripts/tune_weights.py`.
+
+## 2026-12-11 — OBV Zero-Crossing Fix, Stage-2 Continuation Resets, Half-Risk High-Vol Lane & Trailing Runner
+
+Motivated by a 479-session walk-forward autopsy of `CUPID.NS` (2025–2026 42.6× rally where live v3 surfaced `0/479` days) cross-checked against 750 sessions of 5 non-CUPID 18-month NSE stocks (`AUROPHARMA`, `BHARATFORG`, `BHEL`, `TITAN`, `UNITDSPR`). Offline-verified: **329/329** backend unit tests, **33/33** `scripts/test_pre_breakout_accuracy.py`, `compileall` clean, Pydantic `Pick.model_validate` clean. All new behavioral knobs are reversible via env vars.
+
+### 1. Zero-crossing-safe OBV-90d across all decision sites (bug fix)
+- **`backend/stages/lt_flow.py`**: migrated Check 1 and margin calculation from legacy `obv_slope_pct` (which inverted sign across zero on Stage-1→2 turnarounds, e.g. reporting `-628.9%` when OBV climbed from `-49.5M` to `+261.7M`) to zero-crossing-safe `obv_norm_slope_pct` (matching `[LTV]` and `early_accumulation`). Recalibrated `OBV_90D_SLOPE_MIN=5.0` and widened full-credit margin span `OBV_90D_MARGIN_SPAN=30.0` (full 1.0 credit at `+35%` norm OBV-90d, since median positive norm OBV across 850 real NSE bars is `+47.3%`). Legacy `obv_90d_slope_pct` stays in `features` for trace back-compat.
+- **`backend/volume_signals.py`**: switched StrategySignal OBV-90d card, `long_score_parts`, and `_classify_entry_timing(..., obv_slope_90d=...)` to zero-crossing-safe `obv_norm_slope_90d_pct` / `obv_norm_slope_180d_pct` (stops turnaround stocks from being falsely stamped `"late — institutions distributing"`).
+- **`backend/stages/rank.py`**: switched Bonus #2 (`OBV-90d >= +5%`) from `obv_slope_pct` to `obv_norm_slope_pct`.
+
+### 2. Healthy Stage-2 continuation resets (`backend/volume_signals.py`)
+- Multi-leg Stage-2 leaders with `pc180 > 35%` are now classified as `"mid"` (Stage-2 continuation base) instead of `"late"` when `weinstein_stage == "stage_2_advance"`, normalized `OBV-90d >= 5.0%`, `pc30 <= 22.0%`, `close_vs_ma50_pct <= 20.0%`, and short-term base/demand evidence is present (`vdu` / `pocket_pivots >= 1` / `price_tightness <= 18%` / `cmf >= 0`).
+- Preserves all exclusions for `stage_3_top`, Stage-4 `"missed"`, negative-OBV distribution-into-strength, and extended vertical chases. Keeps `rank.py` (`EXCLUDE_LATE_ENTRY`) and `buy_readiness.py` (`_EXTENDED_TIMINGS`) in lockstep. Reversible via `STOCKYA_STAGE2_CONTINUATION=0`.
+
+### 3. Half-risk high-volatility lane (`backend/stages/rank.py`, `backend/stages/hypothesis.py`, `backend/position_sizer.py`, `middleware/schemas.py`)
+- Confirmed composite survivors (`S >= COMPOSITE_TAU`) with `3.0% < ATR <= 5.0%` (`HIGH_VOL_ATR_PCT_MAX=5.0`) are admitted into `volatility_lane="high_vol"` and sized at **`0.5%` account risk** (`HIGH_VOL_ACCOUNT_RISK_PCT=0.005`, half of core `1.0%`) to cushion NSE mid/small-cap overnight gap-through risk.
+- `rank_lead_fallback` (`lead_watch`) stays strictly capped at `MAX_PICK_ATR_PCT=3.0%`. Reversible via `STOCKYA_HIGH_VOL_LANE=0`.
+
+### 4. Share-count-aware trailing runner leg (`backend/position_sizer.py`, `backend/stages/hypothesis.py`, `backend/positions_view.py`, `middleware/schemas.py`)
+- `size_position(..., runner_fraction=0.25)` splits `50%` T1 / `25%` T2 / `25%` trailing runner when `shares_total >= 4`, keeps `1` trailing runner share (instead of rounding to `0`) when `2 <= shares_total < 4`, and leaves `shares_runner=0` when `shares_total == 1` or `runner_fraction == 0.0` (default).
+- `hypothesis.py` engages the runner when `STOCKYA_TRAILING_RUNNER=1` (default ON; `=0` disables) and adds `exit_schedule["runner"]`. `positions_view._action_for(..., shares_runner>0)` raises stop to `T1` at T2 hit and trails the runner on volume exit-watch.
+
+### Walk-forward verification
+- **`CUPID.NS` (479 sessions, 2025–2026):** `0` → `3` confirmed picks, capturing both `2025-07-11` (`₹23.70`, `S=0.356`, `BUY`, `0.50%` risk, `T+30 +42.8%`, peak `+1,895.6%`) and `2025-11-07` (`₹52.08`, `S=0.342`, `BUY`, `0.50%` risk, `T+30 +69.6%`, peak `+779.6%`), while `buy_readiness` honestly marked `2026-02-26` (`CMF -0.16`) as `avoid`.
+- **5 non-CUPID NSE 18-month stocks (750 sessions):** `13 → 23` confirmed picks (only `4` in `high_vol`, `3` `BUY` verdicts), median T+30 improved `+5.4% → +6.5%`.
+- New tests: `backend/tests/test_multibagger_fixes.py` (17 tests).
+
 ## 2026-11-26 — v4 Bounded-Profile Architecture (350 stocks, 1 file/stock, 30-day demand, daily run logs, 3-hour runtime fix)
 
 Owner ask: fix the ~3-hour load time, build a daily volume-only profile for 350 stocks with bounded disk usage (1 file per stock + compact dated summary + archive/purge), digest & trash historical per-day traces, focus on 30-day forward demand, and write one clear daily refresh log showing completed vs remaining steps.

@@ -90,3 +90,9 @@ dev-backend.err.log
 dev-backend.out.log
 dev-frontend.err.log
 dev-frontend.out.log
+
+# ---- Scratch / one-off research harnesses & atomic temp files --------
+_harness_*.py
+scratch/
+*.tmp
+*.json.tmp

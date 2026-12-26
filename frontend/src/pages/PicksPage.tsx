@@ -1,28 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { RefreshCw, Sparkles } from 'lucide-react'
 import { fetchPicks, fmtDateTimeIST, refreshPicks } from '../api'
+import { AccumulationWatchlistPanel } from '../components/AccumulationWatchlistPanel'
+import { ActiveBuysPanel } from '../components/ActiveBuysPanel'
 import { PickCard } from '../components/PickCard'
-import { PullbackSetupsTable } from '../components/PullbackSetupsTable'
-import { Section2Dashboard } from '../components/Section2Dashboard'
+import { RegimeBanner } from '../components/RegimeBanner'
+import { WeeklyAccumulationPanel } from '../components/WeeklyAccumulationPanel'
 import type { PicksResponse } from '../types'
-
-// TWO-SECTION / SIMPLE MODE (owner ask, 2026-09-19; tabs removed 2026-10-02).
-// The page renders exactly two content sections: (1) Top picks by volume,
-// (2) Pullback Re-Entry Setups on the last ~45-60 days of picks. The strategy
-// tab bar and the header links to other pages (My positions / Backtest / Price
-// trend) are gone too — see App.tsx, which routes only "/" and "/stock/:symbol".
-// Everything is commented, not deleted, so any panel/tab can be restored:
-//   import { Link } from 'react-router-dom'
-//   import { Briefcase, FlaskConical } from 'lucide-react'
-//   import { StrategyTabs } from '../components/StrategyTabs'
-//   import { DemoBanner } from '../components/DemoBanner'
-//   import { DataHealthPill } from '../components/DataHealthPill'
-//   import { ClosestToFiringPanel } from '../components/ClosestToFiringPanel'
-//   import { NotActionablePanel } from '../components/NotActionablePanel'
-//   import { CoiledAccumulatorsPanel } from '../components/CoiledAccumulatorsPanel'
-//   import { PickFollowupTable } from '../components/PickFollowupTable'
-//   import { DeliveryWeightedPicks } from '../components/DeliveryWeightedPicks'
-//   import { RegimeBanner } from '../components/RegimeBanner'
 
 export function PicksPage() {
   const qc = useQueryClient()
@@ -36,162 +20,99 @@ export function PicksPage() {
     onSuccess: (resp: PicksResponse) => qc.setQueryData(['picks'], resp),
   })
 
-  // Section 1 — the top picks, by volume. One clean list (no sub-split).
   const topPicks = data?.picks ?? []
-  const pullbackSetups = data?.pullback_setups ?? []
-  const section2 = data?.section2_dashboard
+  const accumWatchlist = data?.accumulation_watchlist ?? null
+  const weeklyAccum = data?.weekly_accumulation ?? null
+  const activeBuys = accumWatchlist?.active_buys ?? []
 
   return (
-    <div className="mx-auto max-w-6xl px-6 py-10">
+    <div className="mx-auto max-w-6xl px-6 py-8">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="flex items-center gap-2 text-2xl font-bold text-slate-900">
             <Sparkles className="h-5 w-5 text-amber-500" />
-            Today&apos;s Picks{topPicks.length > 0 ? ` (${topPicks.length})` : ''}
+            Stockiya · Volume Accumulation
           </h1>
-          <p className="mt-1 text-sm text-slate-700">
-            <span className="font-medium">Don&apos;t invent. Follow the institutions.
-            Pick one.</span>
-          </p>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Swing trading · 3-week to 3-month typical hold · daily review ·{' '}
-            <span className="font-mono">{data?.date ?? '—'}</span>
+          <p className="mt-1 font-mono text-xs text-slate-500">
+            EOD <span className="font-semibold text-slate-700">{data?.date ?? '—'}</span>
             {data?.generated_at && (
-              <span className="ml-2 font-mono text-slate-400">
-                · generated {fmtDateTimeIST(data.generated_at)}
+              <span className="ml-2 text-slate-400">
+                · updated {fmtDateTimeIST(data.generated_at)}
               </span>
             )}
             {data?.demo_mode && (
-              <span className="ml-2 rounded bg-rose-200 px-2 py-0.5 text-xs font-bold uppercase tracking-wide text-rose-900">
-                ⚠ Demo data
+              <span className="ml-2 rounded bg-rose-200 px-2 py-0.5 text-[11px] font-bold uppercase text-rose-900">
+                DEMO DATA
               </span>
             )}
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => refresh.mutate()}
-            disabled={refresh.isPending || isLoading}
-            className="flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 shadow-sm transition hover:border-slate-400 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <RefreshCw
-              className={`h-4 w-4 ${refresh.isPending ? 'animate-spin' : ''}`}
-            />
-            {refresh.isPending ? 'Regenerating…' : 'Refresh picks'}
-          </button>
-        </div>
+
+        <button
+          onClick={() => refresh.mutate()}
+          disabled={refresh.isPending || isLoading}
+          className="flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-sm transition hover:border-slate-400 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <RefreshCw
+            className={`h-4 w-4 ${refresh.isPending ? 'animate-spin' : ''}`}
+          />
+          {refresh.isPending ? 'Refreshing EOD…' : 'Refresh'}
+        </button>
       </header>
 
-      <main className="mt-8">
-        {isLoading && <SkeletonGrid />}
+      {/* Market Regime Banner (GREEN / RED MARKET) */}
+      <RegimeBanner regime={data?.regime} />
+
+      <main className="mt-7">
+        {isLoading && <SkeletonTable />}
+
         {isError && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 p-5 text-sm text-rose-800">
             <div className="font-semibold">Could not load picks.</div>
             <div className="mt-1 font-mono text-xs">{(error as Error).message}</div>
-            <div className="mt-2 text-xs text-rose-700">
-              Check that the backend is running on http://localhost:8000.
-            </div>
           </div>
         )}
 
-        {/* Section 1 — Top picks by volume. */}
-        {data && topPicks.length > 0 && (
-          <section>
-            <SectionHeading
-              tone="emerald"
-              title={`Top picks (by volume) (${topPicks.length})`}
-              subtitle="The volume pipeline's strongest candidates for today."
+        {/* Watchlist-First Persistent Mode (default) */}
+        {data && accumWatchlist && (
+          <>
+            <ActiveBuysPanel
+              activeBuys={activeBuys}
+              safeBandPct={accumWatchlist.safe_entry_band_pct ?? 5}
+              maxHoldDays={accumWatchlist.max_hold_days ?? 250}
+              replayedDates={accumWatchlist.replayed_dates ?? []}
             />
-            <div className={`mt-4 grid grid-cols-1 gap-5 ${gridCols(topPicks.length)}`}>
-              {topPicks.map((p) => (
-                <PickCard key={p.symbol} pick={p} />
-              ))}
-            </div>
+            <AccumulationWatchlistPanel watchlist={accumWatchlist} />
+            {weeklyAccum && <WeeklyAccumulationPanel weekly={weeklyAccum} />}
+          </>
+        )}
+
+        {/* Legacy daily fallback (only when STOCKYA_ACCUM_WATCHLIST=0) */}
+        {data && !accumWatchlist && (
+          <section>
+            {topPicks.length > 0 ? (
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+                {topPicks.map((p) => (
+                  <PickCard key={p.symbol} pick={p} />
+                ))}
+              </div>
+            ) : (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 font-mono text-xs text-slate-600">
+                {data.message || '0 picks today.'}
+              </div>
+            )}
           </section>
         )}
-
-        {/* No picks today — say so plainly (never a blank page). */}
-        {data && topPicks.length === 0 && (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-            <span className="font-semibold">No pick cleared the bar today.</span>{' '}
-            <span className="opacity-90">
-              {data.message ||
-                'Normal for a large universe — quality over quantity. See the pullback setups below.'}
-            </span>
-          </div>
-        )}
       </main>
-
-      {/* Section 2 — recent-picks analysis. Prefer the tiled dashboard; fall
-          back to the legacy setups table for older payloads. */}
-      {section2 ? (
-        <Section2Dashboard dash={section2} />
-      ) : (
-        pullbackSetups.length > 0 && <PullbackSetupsTable rows={pullbackSetups} />
-      )}
-
-      {data && (
-        <footer className="mt-8 text-xs text-slate-400">
-          Generated at <span className="font-mono">{data.generated_at}</span> IST
-        </footer>
-      )}
     </div>
   )
 }
 
-// Column count matches the old single-grid behaviour: 1 card = centered single
-// column, 2 = two columns, 3+ = three columns.
-function gridCols(n: number): string {
-  return n === 1
-    ? 'lg:grid-cols-1 max-w-2xl'
-    : n === 2
-    ? 'lg:grid-cols-2'
-    : 'lg:grid-cols-3'
-}
-
-function SectionHeading({
-  title,
-  subtitle,
-  tone,
-}: {
-  title: string
-  subtitle?: string
-  tone: 'emerald' | 'amber' | 'slate'
-}) {
-  const bar = {
-    emerald: 'bg-emerald-500',
-    amber: 'bg-amber-500',
-    slate: 'bg-slate-400',
-  }[tone]
+function SkeletonTable() {
   return (
-    <div className="flex items-start gap-3">
-      <span className={`mt-1 h-5 w-1 flex-shrink-0 rounded-full ${bar}`} />
-      <div>
-        <h2 className="text-lg font-bold text-slate-900">{title}</h2>
-        {subtitle && <p className="mt-0.5 text-sm text-slate-600">{subtitle}</p>}
-      </div>
-    </div>
-  )
-}
-
-function SkeletonGrid() {
-  return (
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
-      {[0, 1, 2].map((i) => (
-        <div
-          key={i}
-          className="h-72 animate-pulse rounded-2xl border border-slate-200 bg-white p-6"
-        >
-          <div className="h-5 w-2/3 rounded bg-slate-200" />
-          <div className="mt-2 h-3 w-1/3 rounded bg-slate-200" />
-          <div className="mt-6 h-8 w-1/2 rounded bg-slate-200" />
-          <div className="mt-6 grid grid-cols-3 gap-3">
-            <div className="h-14 rounded bg-slate-100" />
-            <div className="h-14 rounded bg-slate-100" />
-            <div className="h-14 rounded bg-slate-100" />
-          </div>
-        </div>
-      ))}
+    <div className="space-y-4">
+      <div className="h-44 animate-pulse rounded-2xl border border-slate-200 bg-white p-6" />
+      <div className="h-64 animate-pulse rounded-2xl border border-slate-200 bg-white p-6" />
     </div>
   )
 }

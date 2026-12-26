@@ -756,26 +756,106 @@ def run_universe(
                  top5, composites[len(composites) // 2], COMPOSITE_TAU)
     _log_gate_breakdown(results)
 
-    # ---- Phase 2: rank + select ----
-    prog.start(3, "Rank survivors & select top picks", f"{len(survivors)} passed S>={COMPOSITE_TAU:.2f}")
+    # ---- Phase 2: rank + select (Watchlist-First or legacy daily scan) ----
+    prog.start(3, "Update Accumulation Watchlist & promote BUYs", f"{len(results)} scanned")
     lead_fallback_fired = False
+    watchlist_snapshot: Optional[dict] = None
+    watchlist_origins: dict[str, dict] = {}
+    from . import accumulation_watchlist as _wl_mod
+    from .stages.rank import score_promoted_survivors
+
+    watchlist_mode = _wl_mod.enabled()
+    _idx_close = None
+    try:
+        from .fetch import fetch_ohlcv as _fetch_idx
+        _idx_df = _fetch_idx("^CNX100")
+        if _idx_df is not None and not _idx_df.empty and "Close" in _idx_df.columns:
+            _idx_close = _idx_df["Close"].astype(float)
+    except Exception:
+        _idx_close = None
+
+    if watchlist_mode:
+        try:
+            promoted_pairs, watchlist_snapshot = _wl_mod.update_watchlist_from_run(
+                today_iso=today_iso,
+                results=results,
+                index_close=_idx_close,
+                persist=not demo_mode,
+            )
+            watchlist_origins = {r.symbol: orig for r, orig in promoted_pairs}
+            _ws = (watchlist_snapshot or {}).get("stats") or {}
+            log.info(
+                "  [Phase 2/4] Accumulation Watchlist: active_buys=%d (safe=%d) | "
+                "watch=%d (armed=%d) | added=%d | dropped=%d | promoted=%d | replayed=%d",
+                _ws.get("active_buys_total", 0), _ws.get("safe_entry_count", 0),
+                _ws.get("active_total", 0), _ws.get("armed_for_breakout", 0),
+                _ws.get("added_today", 0), _ws.get("dropped_today", 0),
+                _ws.get("promoted_today", 0), _ws.get("replayed_sessions", 0),
+            )
+        except Exception:
+            log.exception("  [Phase 2/4] accumulation_watchlist failed — falling back to daily scan")
+            watchlist_mode = False
+            promoted_pairs = []
+
+    # Parallel Weekly Self-Normalized Engine + Weinstein Stage-4 E3 Exit Monitor.
+    # Runs alongside the daily engine without touching live daily BUY selection.
+    weekly_snapshot: Optional[dict] = None
+    try:
+        from . import weekly_accumulation as _wk_mod
+        if _wk_mod.enabled():
+            weekly_snapshot = _wk_mod.update_weekly_from_run(
+                today_iso=today_iso,
+                results=results,
+                index_close=_idx_close,
+                persist=not demo_mode,
+            )
+            # Also attach advisory E2 weekly exit alert onto each Daily Persistent Active BUY
+            if watchlist_snapshot and isinstance(watchlist_snapshot.get("active_buys"), list):
+                _res_by_sym = {r.symbol: r for r in results}
+                for _ab in watchlist_snapshot["active_buys"]:
+                    _r = _res_by_sym.get(_ab.get("symbol"))
+                    if _r is not None and getattr(_r, "ohlcv", None) is not None:
+                        _e2 = _wk_mod.evaluate_e2_for_ohlcv(
+                            _r.ohlcv,
+                            today_iso,
+                            floor_px=_ab.get("support_floor"),
+                        )
+                        if _e2 is not None:
+                            _ab["weekly_exit_alert"] = _e2
+            _wks = (weekly_snapshot or {}).get("stats") or {}
+            log.info(
+                "  [Phase 2/4] Weekly Pilot (wk %s%s): buys=%d (intact=%d, weak=%d, exit=%d) | watch=%d",
+                weekly_snapshot.get("completed_week_ending"),
+                " [in-progress]" if weekly_snapshot.get("current_week_in_progress") else "",
+                _wks.get("active_buys_total", 0),
+                _wks.get("intact_count", 0),
+                _wks.get("weakening_count", 0),
+                _wks.get("exit_alert_count", 0),
+                _wks.get("watch_total", 0),
+            )
+    except Exception:
+        log.exception("  [Phase 2/4] weekly_accumulation pilot failed (continuing cleanly)")
+        weekly_snapshot = None
+
     if regime_halted:
         # STOCKYA_REGIME_HALT=1 only: opt-in strict mode -> never issue a BUY
-        # alert when the index is below its 50d MA. Selection and the pre-breakout
-        # LEAD fallback are both skipped; the monitoring panels below still build
-        # so the page shows content under a regime warning. Default behaviour
-        # (regime warning-only) does NOT enter this branch.
+        # alert when the index is below its 50d MA. Watchlist still updates above
+        # so bases keep qualifying/dropping during corrections; only BUY selection
+        # is suppressed.
         selected = []
         log.info("  [Phase 2/4] Regime OFF (STOCKYA_REGIME_HALT=1) — "
                  "selection skipped (0 buy picks today).")
+    elif watchlist_mode:
+        # Option-1 Watchlist-First mode: ONLY stocks vetted on the Early
+        # Accumulation Watchlist (>= MIN_WATCH_DAYS holding base support) that
+        # fire a confirmed Breakout or Early Pocket-Pivot today enter Today's
+        # Picks. Zero unconfirmed coils or lead_watch fallbacks in main picks.
+        promoted_results = [r for r, _ in promoted_pairs]
+        selected = score_promoted_survivors(promoted_results, top_n=top_n)
     else:
         log.info("  [Phase 2/4] Confirmation ranking over %d survivors ...", len(survivors))
         selected = rank_survivors(survivors, top_n=top_n)
-        # Guaranteed daily pre-breakout LEAD: if nothing cleared confirmation,
-        # surface the single best calm, accumulation-confirmed base coiling just
-        # under τ (ATR ceiling + accumulation + day-0 coherence still enforced —
-        # see rank.rank_lead_fallback). Never leaves the day empty when a genuine
-        # pre-breakout candidate exists; badged watch-grade downstream.
+        # Guaranteed daily pre-breakout LEAD (legacy mode only)
         if not selected:
             lead = rank_lead_fallback(hard_survivors)
             if lead is not None:
@@ -811,6 +891,8 @@ def run_universe(
                 res, res.snapshot or {},
                 account_value=account_value,
                 today_iso=today_iso,
+                regime_passed=regime.passed,
+                watchlist_origin=watchlist_origins.get(res.symbol),
             )
             # Advisory NSE delivery-% (accumulation vs churn). File-only, no
             # fetch; None-safe when no delivery files are on disk. Attached here
@@ -1016,6 +1098,28 @@ def run_universe(
                 "tickers failed at [I] Ingest. Set DEMO_MODE=1 in backend/.env "
                 "(fastest), or provide a valid STOCKYA_OHLCV_DIR, then restart."
             )
+        elif watchlist_mode and watchlist_snapshot is not None:
+            _ws = watchlist_snapshot.get("stats") or {}
+            _ab = _ws.get("active_buys_total", 0)
+            _se = _ws.get("safe_entry_count", 0)
+            _act = _ws.get("active_total", 0)
+            _arm = _ws.get("armed_for_breakout", 0)
+            _drp = _ws.get("dropped_today", 0)
+            _cl = _ws.get("closest_to_pivot") or {}
+            _cl_txt = (
+                f" Closest to pivot: {_cl['symbol'].replace('.NS', '')} "
+                f"({_cl['distance_to_pivot_pct']:+.1f}% vs ₹{_cl['pivot_high']})."
+                if _cl.get("symbol") and _cl.get("distance_to_pivot_pct") is not None
+                else ""
+            )
+            _ab_txt = f"{_ab} active BUY(s) ({_se} safe entry) · " if _ab else ""
+            message = (
+                f"{_ab_txt}0 new BUY promotions today · {_act} on Watchlist "
+                f"({_arm} armed >= {_wl_mod.MIN_WATCH_DAYS}d"
+                + (f", {_drp} dropped" if _drp else "")
+                + ")."
+                + _cl_txt
+            )
         else:
             message = (
                 f"Nothing cleared composite S ≥ {COMPOSITE_TAU:.2f} today. "
@@ -1159,7 +1263,7 @@ def run_universe(
         stamp_readiness(_p)
     for _p in not_actionable:
         stamp_readiness(_p)
-    show_all = main_show_all()
+    show_all = main_show_all() and not watchlist_mode
     if show_all and not_actionable:
         main_for_render = sorted(
             visible_picks + not_actionable,
@@ -1176,6 +1280,10 @@ def run_universe(
         closest_to_firing=closest_to_firing,
         watchlist=watchlist,
     )
+    if watchlist_snapshot is not None:
+        response["accumulation_watchlist"] = watchlist_snapshot
+    if weekly_snapshot is not None:
+        response["weekly_accumulation"] = weekly_snapshot
 
     # Section 2 — Pullback Re-Entry Setups on previous picks with persisted
     # interest (see the Phase-4 note above). Additive/optional; absent when empty
@@ -1301,6 +1409,7 @@ def run_universe(
             closest=closest_to_firing,
             data_health=data_health,
             top_demand_30d=top_demand_rows[:10],
+            accumulation_watchlist=watchlist_snapshot,
         )
         log.info("  [Phase 7] Wrote selection summary %s", summary_path.name)
     except Exception:

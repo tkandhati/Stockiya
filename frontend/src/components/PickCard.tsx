@@ -100,6 +100,33 @@ export function PickCard({ pick }: { pick: Pick }) {
                 {pick.readiness.label}
               </span>
             )}
+            {pick.watchlist_origin && (
+              <span
+                className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-900"
+                title={`Watched ${pick.watchlist_origin.days_watched}d since ${pick.watchlist_origin.added_date} (base floor ₹${pick.watchlist_origin.support_floor})`}
+              >
+                ✓ Watchlist {pick.watchlist_origin.days_watched}d ·{' '}
+                {pick.watchlist_origin.trigger_kind === 'pocket_pivot'
+                  ? 'Early Pivot'
+                  : 'Breakout'}
+              </span>
+            )}
+            {pick.regime_caution_note && (
+              <span
+                className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900"
+                title={pick.regime_caution_note}
+              >
+                ⚠ Regime half-risk
+              </span>
+            )}
+            {pick.volatility_lane === 'high_vol' && (
+              <span
+                className="rounded-full bg-indigo-100 px-2 py-0.5 text-xs font-semibold text-indigo-800"
+                title={pick.high_vol_note || 'High-volatility lane: 0.5% account risk'}
+              >
+                High-vol · 0.5% risk
+              </span>
+            )}
             <h2 className="text-xl font-semibold leading-tight text-slate-900">
               {pick.company || pick.symbol}
             </h2>

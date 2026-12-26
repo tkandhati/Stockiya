@@ -52,9 +52,10 @@ import math
 import os
 from typing import Optional
 
-# Reuse the ONE source of truth for money-flow distribution thresholds so this
-# verdict and the tier guard / contradiction can never drift apart.
+# Reuse the ONE source of truth for money-flow distribution thresholds and the
+# long-term 150d-MA floor so this verdict, smart_money, and [LT] never drift apart.
 from .smart_money import AD_SLOPE_DISTRIBUTION_MAX, CMF_DISTRIBUTION_MAX
+from .stages.lt_flow import MA150_SLOPE_MIN
 
 # --------------------------------------------------------------------------- #
 # Fix points
@@ -84,6 +85,14 @@ AD_SLOPE_ABS_MAX: float = 100000.0        # A/D 30d slope beyond ±100000% is a 
 def _enabled() -> bool:
     """On by default; STOCKYA_BUY_READINESS=0 restores pure-composite behaviour."""
     return os.environ.get("STOCKYA_BUY_READINESS", "1") != "0"
+
+
+def _ma150_floor_enabled() -> bool:
+    """Require non-declining 150d MA (slope >= MA150_SLOPE_MIN) in Layer 1
+    Structure. Default ON; STOCKYA_MA150_FLOOR_GUARD=0 disables."""
+    return os.environ.get("STOCKYA_MA150_FLOOR_GUARD", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
 
 
 def _num(x) -> Optional[float]:
@@ -163,16 +172,31 @@ def _assess_structure(payload: dict) -> tuple[bool, list[str]]:
         )
         return False, notes
 
+    # Universal Weinstein trend-floor invariant: never stamp BUY (or pass
+    # Layer 1 Structure) while the 150-day (30-week) MA is actively declining.
+    # Bounces above a falling 150d MA face heavy overhead supply (Stage 4 /
+    # bear-market rally traps that soft-gate [LT] can otherwise be outvoted on).
+    ma150_slope = _num(conf.get("ma_30w_slope_pct"))
+    if _ma150_floor_enabled() and ma150_slope is not None and ma150_slope < MA150_SLOPE_MIN:
+        notes.append(
+            f"150d MA declining ({ma150_slope:+.2f}% < {MA150_SLOPE_MIN:.1f}%) — "
+            "overhead supply / Stage-4 risk; wait for long-term floor to flatten"
+        )
+        return False, notes
+
     stage2 = "2" in stage  # "stage_2_advance", "Stage 2", etc.
-    if not (stage2 or durable_slow):
+    wl_origin = payload.get("watchlist_origin") or {}
+    wl_vetted = bool(wl_origin.get("days_watched"))
+    if not (stage2 or durable_slow or wl_vetted):
         notes.append(
             f"no Stage-2 / durable-accumulation base confirmed (stage={stage or '—'})"
         )
         return False, notes
 
     notes.append(
-        ("Weinstein Stage-2" if stage2 else "durable slow accumulation")
+        ("Weinstein Stage-2" if stage2 else ("vetted accumulation watchlist base" if wl_vetted else "durable slow accumulation"))
         + (" + durable flow" if stage2 and durable_slow else "")
+        + (f" ({wl_origin.get('days_watched')}d watched)" if wl_vetted else "")
     )
     return True, notes
 
@@ -201,7 +225,11 @@ def _assess_money_flow(payload: dict) -> tuple[bool, list[str]]:
         notes.append(f"CMF {cmf:+.2f} <= {CMF_DISTRIBUTION_MAX} (selling at the close)")
 
     ad = _num(mf.get("ad_line_slope_pct"))
-    if ad is not None and ad <= AD_SLOPE_DISTRIBUTION_MAX:
+    # Mirror smart_money.distribution_warning coherence: when CMF-21d is present
+    # and non-negative (net buying at the close over the last month), A/D alone
+    # does not contradict it into a false distribution avoid.
+    ad_confirms_dist = (cmf is None) or (cmf < 0.0)
+    if ad is not None and ad <= AD_SLOPE_DISTRIBUTION_MAX and ad_confirms_dist:
         fail = True
         notes.append(f"A/D-line {ad:+.0f}%/30d <= {AD_SLOPE_DISTRIBUTION_MAX} (falling)")
 
@@ -226,6 +254,12 @@ def _assess_trigger(payload: dict) -> tuple[bool, list[str]]:
     br_fired = br_today or ("BR" in passed and "BR" not in failed)
     if br_fired:
         return True, ["breakout fired today (close > 20d high on volume, upper-third close)"]
+    wl = payload.get("watchlist_origin") or {}
+    trig = wl.get("trigger_kind")
+    if trig in ("breakout", "pocket_pivot"):
+        days_w = wl.get("days_watched")
+        label = "breakout" if trig == "breakout" else "early pocket-pivot ignition near 20d pivot"
+        return True, [f"watchlist promotion — {label} after {days_w or '?'}d clean base"]
     return False, ["no confirmed breakout yet (BR gate not passed)"]
 
 

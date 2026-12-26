@@ -21,13 +21,20 @@ Lives alongside the legacy hypothesis.py until Task #10 cutover swaps them.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 from ..early_accumulation import assess_early_accumulation
 from ..entry_stage_label import entry_stage_label
 from ..indicators import sma, stealth_demand_ratio, volume_spike_event
 from ..pipeline import PipelineResult, classify_trigger
-from ..position_sizer import size_position
+from ..position_sizer import (
+    ACCOUNT_RISK_PCT,
+    HIGH_VOL_ACCOUNT_RISK_PCT,
+    RUNNER_FRACTION,
+    RUNNER_TRAIL_RULE,
+    size_position,
+)
 from ..signal_trajectory import (
     FAILED_BR_VOLUME_MULT,
     FAILED_BR_WINDOW_TRADING_DAYS,
@@ -44,6 +51,25 @@ DAY_45_TIGHTEN_STOP_PCT: float = 0.04   # tunable — entry - 4 % on day 45 if n
 DAY_45_MILESTONE: int = 45               # tunable
 DAY_90_HARD_EXIT_MILESTONE: int = 90     # tunable
 DAY_180_FINAL_EXIT_MILESTONE: int = 180  # tunable
+# Regime-caution risk scaling (PRINCIPLES §7 alignment, 2026-12-11): when the
+# regime index (^CNX100) is at/below its 50d MA and STOCKYA_REGIME_HALT=0, the
+# picker still surfaces picks (owner ask 2026-08-31) but enforces its own
+# "trade smaller" banner by scaling account risk down by REGIME_OFF_RISK_MULT.
+REGIME_OFF_RISK_MULT: float = 0.5        # tunable — halve risk when regime OFF
+
+
+def _trailing_runner_enabled() -> bool:
+    """Keep a post-T2 trailing runner leg (default ON; STOCKYA_TRAILING_RUNNER=0 disables)."""
+    return os.environ.get("STOCKYA_TRAILING_RUNNER", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def _regime_half_risk_enabled() -> bool:
+    """Halve position risk on regime-OFF caution days (default ON; STOCKYA_REGIME_HALF_RISK=0 disables)."""
+    return os.environ.get("STOCKYA_REGIME_HALF_RISK", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
 
 
 def _build_headline(result: PipelineResult) -> str:
@@ -132,6 +158,8 @@ def build_pick_payload(
     *,
     account_value: float = 100000.0,
     today_iso: Optional[str] = None,
+    regime_passed: Optional[bool] = None,
+    watchlist_origin: Optional[dict] = None,
 ) -> dict:
     """Assemble the pick payload for one selected ticker.
 
@@ -159,7 +187,29 @@ def build_pick_payload(
             atr_pct_frac = float(_cs_atr) / 100.0
         except (TypeError, ValueError):
             atr_pct_frac = None
-    plan = size_position(account_value=account_value, entry=entry, atr_pct=atr_pct_frac)
+    _comps_pre = result.confirmation_components or {}
+    volatility_lane = _comps_pre.get("volatility_lane") or "core"
+    high_vol_note = _comps_pre.get("high_vol_note")
+    eff_risk_pct = (
+        HIGH_VOL_ACCOUNT_RISK_PCT if volatility_lane == "high_vol" else ACCOUNT_RISK_PCT
+    )
+    regime_caution_note: Optional[str] = None
+    if regime_passed is False and _regime_half_risk_enabled():
+        eff_risk_pct = eff_risk_pct * REGIME_OFF_RISK_MULT
+        regime_caution_note = (
+            f"Regime CAUTION (index <= 50d MA): position risk scaled to "
+            f"{eff_risk_pct * 100:.2f}% of account (half-size while broad market is below trend)."
+        )
+    eff_runner_frac = RUNNER_FRACTION if _trailing_runner_enabled() else 0.0
+    plan = size_position(
+        account_value=account_value,
+        entry=entry,
+        risk_pct=eff_risk_pct,
+        atr_pct=atr_pct_frac,
+        runner_fraction=eff_runner_frac,
+    )
+    if regime_caution_note:
+        plan.notes.append(regime_caution_note)
 
     headline = _build_headline(result)
     vol_event = volume_spike_event(result.ohlcv).as_dict() if result.ohlcv is not None else None
@@ -202,6 +252,14 @@ def build_pick_payload(
             ),
         },
     }
+    if plan.shares_runner > 0:
+        exit_schedule["runner"] = {
+            "milestone_days": DAY_180_FINAL_EXIT_MILESTONE,
+            "action": "trail_runner",
+            "trigger": f"T2 ({plan.t2:.2f}) hit — keep {plan.shares_runner} runner share(s)",
+            "new_stop": round(plan.t1, 2),
+            "note": RUNNER_TRAIL_RULE,
+        }
 
     # Trigger-aware exit language. Divergent (pre-breakout) entries can't use
     # the standard "OBV-30d turns down" rule because their 30d OBV was already
@@ -415,6 +473,10 @@ def build_pick_payload(
         # see rank.rank_lead_fallback). `lead_note` explains a watch-grade lead.
         "selection_tier": _comps.get("selection_tier"),
         "lead_note": _comps.get("lead_note"),
+        "volatility_lane": volatility_lane,
+        "high_vol_note": high_vol_note,
+        "regime_caution_note": regime_caution_note,
+        "watchlist_origin": watchlist_origin,
         "trace_id": result.trace_id,
         "company": snapshot.get("company"),
         "sector": snapshot.get("sector"),

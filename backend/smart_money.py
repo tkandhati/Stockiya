@@ -102,15 +102,18 @@ DIST_DAY_WARN: int = 3
 # Money-flow (Chaikin) distribution floors — the "OBV rises on range-bound churn
 # but the CLOSES are weak" trap (the picks spine is OBV-based, so this is the leg
 # it is blind to). Both are sourced from the volume-signature the ranker already
-# computes (`volume_signals.compute` → CMF 21d, A/D-line 30d slope %); nothing is
-# recomputed. CMF is bounded [-1, +1] and volume_signals' own display layer calls
-# `cmf <= -0.10` "sustained selling pressure" — we demand a margin BEYOND that
-# (-0.15) before money flow may change a selection tier, so a merely-soft CMF on a
-# genuine healing base does not trip it. The A/D floor mirrors volume_signals' own
-# `ad_slope <= -5 %/30d` "A/D falling — distribution" label exactly (not fit to any
-# one incident). Fail-open: a missing/uncomputable metric contributes no reason.
+# computes (`volume_signals.compute` -> CMF 21d, zero-crossing-safe normalized
+# A/D-line 30d slope %); nothing is recomputed. CMF is bounded [-1, +1] and
+# volume_signals' own display layer calls `cmf <= -0.10` "sustained selling
+# pressure" — we demand a margin BEYOND that (-0.15) before money flow may
+# change a selection tier, so a merely-soft CMF on a genuine healing base does
+# not trip it. Normalized 30d A/D slope has ~3-5x the numeric amplitude of the
+# legacy endpoint % delta, so -25% is the calibrated steep-decline floor, AND
+# when CMF-21d is present and non-negative (>= 0, net buying at the close over
+# the last month), A/D alone does not contradict CMF to fire a false distribution
+# alarm. Fail-open: a missing/uncomputable metric contributes no reason.
 CMF_DISTRIBUTION_MAX: float = -0.15
-AD_SLOPE_DISTRIBUTION_MAX: float = -5.0
+AD_SLOPE_DISTRIBUTION_MAX: float = -25.0
 
 # Hard cap on the blended bullish confirmation the caller may tilt on.
 CONFIRMATION_CAP: float = 1.0
@@ -206,7 +209,15 @@ def distribution_warning(
     adv = delivery_adv or {}
     infl = feat.get("obv_flow_inflection")
     dist = _to_float(feat.get("dist_day_count_15"))
-    obv = obv90 if _is_num(obv90) else _to_float(feat.get("obv_90d_slope_pct"))
+    obv = (
+        obv90
+        if _is_num(obv90)
+        else _to_float(
+            feat.get("obv_90d_norm_slope_pct")
+            if feat.get("obv_90d_norm_slope_pct") is not None
+            else feat.get("obv_90d_slope_pct")
+        )
+    )
     cmf = _to_float(feat.get("cmf_21d"))
     ad_slope = _to_float(feat.get("ad_line_slope_pct"))
     deliv_ok = bool(adv.get("available"))
@@ -227,7 +238,12 @@ def distribution_warning(
             f"CMF {cmf:+.2f} — money flow negative at the close (sustained "
             "selling pressure while OBV may look flat)"
         )
-    if _is_num(ad_slope) and ad_slope <= AD_SLOPE_DISTRIBUTION_MAX:
+    # Coherence: CMF-21d is the volume-normalized 21d close-location flow.
+    # If CMF-21d is present and >= 0 (net buying at the close over the last
+    # month), a negative 30d A/D-line slope alone is trailing-window noise, not
+    # active distribution. When CMF is absent or negative, steep A/D decline fires.
+    ad_confirms_dist = (not _is_num(cmf)) or (cmf < 0.0)
+    if _is_num(ad_slope) and ad_slope <= AD_SLOPE_DISTRIBUTION_MAX and ad_confirms_dist:
         reasons.append(
             f"A/D-line {ad_slope:+.0f}%/30d — closes near lows on volume (Chaikin "
             "distribution)"

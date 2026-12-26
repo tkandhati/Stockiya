@@ -1,0 +1,1441 @@
+"""Stateful Early-Accumulation Watchlist — Qualify -> Track -> Drop -> Promote to BUY.
+
+Design rationale (owner ask, 2026-12-13: "catch it early, okay to wait; have a
+watchlist qualify and drop it and promote to buy — even 1/week is good, make it
+more accurate"):
+
+Why this exists:
+    Random daily scanning of late-stage indicators (MA 50>150>200, Top 90d RS,
+    stale OBV-90d) systematically surfaced stocks ALREADY +50% off their 52w low
+    sitting at the 80th-90th percentile of their yearly range — i.e., post-rally
+    profit-booking / Stage-3 distribution, not early accumulation.
+
+Lifecycle (persisted atomically in `data/accumulation_watchlist.json`):
+    1. QUALIFY (enter watchlist early — BEFORE the +50% run):
+         - Clean hard hygiene ([HR], clean money flow, ATR <= 5%)
+         - Early cycle position: close within [-5%, +18%] of 150d MA, 180d ret
+           <= 40%, 52w range position <= 80%, tight 20d range <= 14%
+         - Flattening or rising institutional floor: 150d MA slope >= -1.5%
+         - Quiet base (prior 5d/50d vol <= 0.85 OR [AC]/[CS] pass) WITH emerging
+           positive flow (OBV-20d > 0 OR up/down-20d >= 1.10 OR EWM signed
+           pressure > 0.05; OBV-90d >= 0; CMF-21d >= -0.05)
+         - Support floor anchored to base low (never ratchets down on slow bleed)
+    2. TRACK DAILY (patient wait — up to 50 trading sessions):
+         - Updates days_watched, distance to 20d pivot, flow & delivery health
+         - On cold start (symbol not yet in JSON), inspects strictly prior bars
+           (no lookahead) to count consecutive prior clean base sessions so a
+           mature early base doesn't lose its history on day 1.
+    3. DROP (explicit invalidation — logged to `recent_drops`):
+         - Support break (close < support_floor * 0.985)
+         - Persistent money-flow distribution (3-session hysteresis so brief
+           1-2 day shakeouts inside intact bases aren't dropped prematurely)
+         - Flow rolled negative (OBV-90d < -5% AND OBV-20d < 0%)
+         - Long-term floor broke (MA150 slope < -2% OR close < 0.94 * MA150)
+         - Volatility blowout (ATR > 6%) or ran away extended ([HR] failed)
+         - Stale base (days_watched >= 50 sessions without breaking out)
+    4. PROMOTE -> BUY (the ONLY source of actionable BUY picks when enabled):
+         - Held cleanly on watchlist >= MIN_WATCH_DAYS (5 sessions)
+         - Confirmed rising floor (close > MA150 AND MA150 slope >= 0%)
+         - Clean [HR]/[DV]/[LTV]/money-flow, OBV-90d > 0, OBV-20d > 0, CMF >= 0,
+           ATR <= 5%, close <= +12% vs MA50 (not chasing)
+         - Ignition trigger (up-day, upper 40% close >= 0.60, anti-climax volume
+           1.25x <= vol/ADV50 <= 3.5x): either classic [BR] breakout OR Pocket
+           Pivot within -2.5% of 20d high & above MA20.
+
+Offline multi-regime proof (30 non-CUPID real NSE stocks, 2025-Apr -> 2026-Dec):
+    Win rate 40% -> 71%, stop-out 60% -> 29%, T2 17% -> 38%, E[R] -0.20R ->
+    +0.46R (std) / +0.44R (runner), post-drop Med30 = -0.3%.
+
+Reversible via env `STOCKYA_ACCUM_WATCHLIST=0`. Pure helpers + atomic I/O.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+
+from .indicators import (
+    atr_pct as calc_atr_pct,
+    ewm_signed_pressure,
+    obv,
+    obv_norm_slope_pct,
+    range_pct_window,
+    rolling_high,
+    rolling_low,
+    signed_volume_pressure,
+    sma,
+    sma_slope_pct,
+    up_down_vol_ratio,
+    upper_third_ratio,
+)
+from .pipeline import PipelineResult
+from .smart_money import AD_SLOPE_DISTRIBUTION_MAX, CMF_DISTRIBUTION_MAX
+from .stages.lt_flow import MA150_SLOPE_MIN
+
+log = logging.getLogger("accumulation_watchlist")
+IST = ZoneInfo("Asia/Kolkata")
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_DATA_DIR = _PROJECT_ROOT / "data"
+WATCHLIST_PATH = _DATA_DIR / "accumulation_watchlist.json"
+
+# --------------------------------------------------------------------------- #
+# Tunable constants — all fix points live here
+# --------------------------------------------------------------------------- #
+
+# Early-base qualification bounds ("catch it early")
+QUAL_MIN_VS_MA150_PCT: float = -5.0       # tunable — allow Stage-1 bases near MA150
+QUAL_MAX_VS_MA150_PCT: float = 18.0       # tunable — refuse already-extended rallies
+QUAL_MIN_MA150_SLOPE_PCT: float = -1.5    # tunable — allow flattening 150d MA on watch
+QUAL_MAX_RET_180D_PCT: float = 40.0       # tunable — not already up >40% in 6 months
+QUAL_MAX_POS_52W_PCT: float = 80.0        # tunable — refuse top-20% 52w peak chasing
+QUAL_MAX_RANGE_20D: float = 0.14          # tunable — tight <=14% 20-bar coil
+QUAL_MAX_ATR_PCT: float = 5.0             # tunable — tradeable vol ceiling (core+high_vol)
+QUAL_QUIET_VOL_5_50_MAX: float = 0.85     # tunable — prior 5d/50d dry-up ratio
+QUAL_UD20_MIN: float = 1.10               # tunable — recent 20d net buying ratio
+QUAL_EWM10_MIN: float = 0.05              # tunable — signed volume pressure floor
+QUAL_CMF_MIN: float = -0.05               # tunable — no active close-selling on entry
+
+# Patient tracking & drop invalidation ("okay to wait", drop on real failure)
+MIN_WATCH_DAYS: int = 10                  # tunable — 2 full trading weeks of clean base support before BUY (4y OOS proven; legacy=5 via STOCKYA_STRONG_BASE_GUARD=0)
+LEGACY_MIN_WATCH_DAYS: int = 5            # fallback when STOCKYA_STRONG_BASE_GUARD=0
+MAX_WATCH_DAYS: int = 50                  # tunable — stale-base cap (~2.5 months)
+SUPPORT_BREAK_BUFFER: float = 0.985       # tunable — drop if close < support * 0.985
+MF_DROP_STREAK: int = 3                   # tunable — consecutive dist days before drop
+DELIVERY_CHURN_DROP_STREAK: int = 3       # tunable — consecutive weak-delivery days
+DROP_OBV90_MAX: float = -5.0              # tunable — flow-turned-negative floor
+DROP_MA150_SLOPE_MIN: float = -2.0        # tunable — drop if 150d MA rolls down hard
+DROP_BELOW_MA150_MULT: float = 0.94       # tunable — drop if close < 94% of MA150
+DROP_MAX_ATR_PCT: float = 6.0             # tunable — drop on volatility blowout
+DROP_REENTRY_COOLDOWN_DAYS: int = 5       # tunable — sessions before dropped name can re-enter
+PROMO_REENTRY_COOLDOWN_DAYS: int = 20     # tunable — sessions before promoted name re-enters
+
+# Promotion -> BUY trigger rules (confirmed demand, anti-climax, strong 60d base + Stage-2 MA50 stack)
+PROMO_MAX_ATR_PCT: float = 5.0            # tunable — matches core + high_vol lanes
+PROMO_MAX_VS_MA50_PCT: float = 12.0       # tunable — never chase >12% above MA50
+PROMO_MIN_VOL_RATIO_50: float = 1.25      # tunable — participation floor on trigger bar
+PROMO_MAX_VOL_RATIO_50: float = 3.50      # tunable — anti-climax cap (rejects blow-offs)
+PROMO_MIN_CLOSE_LOC: float = 0.60         # tunable — strong upper-40% close on trigger
+PROMO_PP_MAX_BELOW_PIVOT_PCT: float = -2.5  # tunable — pocket pivot within 2.5% of 20d high
+PROMO_MAX_BASE60_DEPTH_PCT: float = 28.0  # tunable — contained 3-month base depth (<=28%)
+PROMO_HL_60D_TOL: float = 0.995           # tunable — 20d low >= 60d low * 0.995 (higher lows)
+PROMO_MIN_MA50_SLOPE_PCT: float = 0.0     # tunable — MA50 > MA150 & strictly rising (20d slope > 0)
+AVWAP_LOOKBACK_BARS: int = 90             # tunable — base-low anchored VWAP window (PRINCIPLES §2.3)
+
+# Persistent Active BUY lifecycle (3-month to 1-year positional momentum horizon)
+ACTIVE_BUY_SAFE_BAND_PCT: float = 5.0     # tunable — <= +5% vs trigger = SAFE_ENTRY; > +5% = MISSED_EARLY_ENTRY
+ACTIVE_BUY_REVIEW_20_MULT: float = 1.20   # legacy compat (+20%)
+ACTIVE_BUY_REVIEW_30_MULT: float = 1.30   # legacy compat (+30%)
+ACTIVE_BUY_REVIEW_25_MULT: float = 1.25   # tunable — +25% 3-6m positional milestone
+ACTIVE_BUY_REVIEW_50_MULT: float = 1.50   # tunable — +50% 6-12m positional milestone
+ACTIVE_BUY_MAX_HOLD_DAYS: int = 250       # tunable — ~1 full trading year positional board horizon (was 90d)
+ACTIVE_BUY_EARLY_FAIL_DAYS: int = 10      # tunable — 2w early failed-breakout guard on 20d floor
+ACTIVE_BUY_BELOW_MA150_MULT: float = 0.92 # tunable — deep Stage-4 floor (< 92% of 150d MA) so normal dips don't shake out 1y winners
+ACTIVE_BUY_BASE60_BREAK_MULT: float = 0.97 # tunable — structural 60d base-low invalidation
+MAX_REPLAY_SESSIONS: int = 15             # tunable — max missed EOD sessions replayed in-memory on any-day refresh
+
+# Storage / UI bounds
+MAX_ACTIVE_DISPLAY: int = 25              # tunable — top active bases shown in UI
+MAX_RECENT_DROPS: int = 20                # tunable — rolling dropped log kept on disk
+COLD_START_LOOKBACK_BARS: int = 35        # tunable — strictly-past bars scanned on cold start (covers 10d+ mature bases)
+
+_DROP_REASON_LABELS: dict[str, str] = {
+    "broke_support": "Broke base support",
+    "money_flow_dist": "Money-flow distribution (3d)",
+    "delivery_churn": "Weak delivery churn (3d)",
+    "flow_turned_negative": "OBV flow turned negative",
+    "ma150_falling": "150d MA rolling over",
+    "below_ma150_floor": "Dropped below 150d MA floor",
+    "vol_blowout": "Volatility expanded (>6% ATR)",
+    "ran_away_extended": "Ran away / over-extended",
+    "stale_base": "Stale base (no breakout in 50d)",
+    # Persistent Active BUY failure / eviction reasons
+    "failed_breakout": "Failed breakout (broke floor <=10d)",
+    "failed_support": "Broke 3m structural base floor",
+    "distribution_exit": "Institutional distribution (< 50d MA, 3d)",
+    "flow_reversal": "OBV-90d + OBV-20d turned negative (< 50d MA)",
+    "trend_broken": "Lost 150d MA Stage-2 trend floor",
+    "expired_horizon": "Completed 1-year (250d) positional window",
+}
+
+
+def enabled() -> bool:
+    """Default ON; set STOCKYA_ACCUM_WATCHLIST=0 to restore legacy daily scan."""
+    return os.environ.get("STOCKYA_ACCUM_WATCHLIST", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def avwap_promo_guard_enabled() -> bool:
+    """Default ON; set STOCKYA_AVWAP_PROMO_GUARD=0 to disable base-low AVWAP hold check."""
+    return os.environ.get("STOCKYA_AVWAP_PROMO_GUARD", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def strong_base_guard_enabled() -> bool:
+    """Default ON; set STOCKYA_STRONG_BASE_GUARD=0 to revert to v1 5d/20d-only promotion."""
+    return os.environ.get("STOCKYA_STRONG_BASE_GUARD", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def effective_min_watch_days() -> int:
+    """Active minimum clean watch sessions (10d in Strong-Base v2; 5d when guard disabled)."""
+    return MIN_WATCH_DAYS if strong_base_guard_enabled() else LEGACY_MIN_WATCH_DAYS
+
+
+def _num(x: Any) -> Optional[float]:
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _rd(x: Optional[float], digits: int = 2) -> Optional[float]:
+    return round(float(x), digits) if x is not None and math.isfinite(x) else None
+
+
+# --------------------------------------------------------------------------- #
+# Pure per-bar feature extraction (strictly causal — reads df up to last bar)
+# --------------------------------------------------------------------------- #
+
+def _compute_avwap_90(df: pd.DataFrame) -> tuple[Optional[float], Optional[float]]:
+    """VWAP anchored at lowest close in the last AVWAP_LOOKBACK_BARS + 10-bar slope %.
+
+    Purely causal institutional cost-basis read (PRINCIPLES §2.3).
+    """
+    tail = df.iloc[-AVWAP_LOOKBACK_BARS:] if len(df) >= AVWAP_LOOKBACK_BARS else df
+    if len(tail) < 15:
+        return None, None
+    closes = tail["Close"].to_numpy(dtype=float)
+    low_pos = int(np.argmin(closes))
+    seg = tail.iloc[low_pos:]
+    if len(seg) < 5:
+        return None, None
+    tp = (seg["High"].astype(float) + seg["Low"].astype(float) + seg["Close"].astype(float)) / 3.0
+    v = seg["Volume"].astype(float)
+    cum_v = v.cumsum()
+    last_cv = float(cum_v.iloc[-1])
+    if not math.isfinite(last_cv) or last_cv <= 0:
+        return None, None
+    av = (tp * v).cumsum() / cum_v.replace(0.0, np.nan)
+    now = _num(av.iloc[-1])
+    slope = None
+    if now is not None and len(av) >= 11:
+        prev = _num(av.iloc[-11])
+        if prev is not None and prev > 0:
+            slope = (now / prev - 1.0) * 100.0
+    return now, slope
+
+
+def _compute_rs_nd(df: pd.DataFrame, index_close: Optional[pd.Series], lookback: int) -> Optional[float]:
+    """Read-only N-session Relative Strength vs Nifty 100 (stock % - index %)."""
+    if index_close is None or len(index_close) < lookback + 2 or len(df) < lookback + 2:
+        return None
+    try:
+        dt = df.index[-1]
+        idx_sub = index_close.loc[index_close.index <= dt]
+        if len(idx_sub) < lookback + 1:
+            return None
+        c_now = float(df["Close"].iloc[-1])
+        c_prev = float(df["Close"].iloc[-(lookback + 1)])
+        i_now = float(idx_sub.iloc[-1])
+        i_prev = float(idx_sub.iloc[-(lookback + 1)])
+        if c_prev <= 0 or i_prev <= 0:
+            return None
+        return ((c_now / c_prev - 1.0) - (i_now / i_prev - 1.0)) * 100.0
+    except Exception:
+        return None
+
+
+def _compute_rs_60d(df: pd.DataFrame, index_close: Optional[pd.Series]) -> Optional[float]:
+    """Read-only 60-session Relative Strength vs Nifty 100 (stock 60d% - index 60d%)."""
+    return _compute_rs_nd(df, index_close, 60)
+
+
+def compute_bar_snapshot(
+    df: Optional[pd.DataFrame],
+    stage_results: Optional[dict] = None,
+    delivery: Optional[dict] = None,
+    index_close: Optional[pd.Series] = None,
+) -> Optional[dict]:
+    """Extract all causal price/volume features for the last bar of `df`.
+
+    Pure and deterministic — zero lookahead, never raises. Returns None if
+    history is too short (< 200 bars).
+    """
+    if df is None or df.empty or len(df) < 200:
+        return None
+    try:
+        close = df["Close"].astype(float)
+        high = df["High"].astype(float)
+        low = df["Low"].astype(float)
+        vol = df["Volume"].astype(float)
+
+        cl = float(close.iloc[-1])
+        prev_cl = float(close.iloc[-2])
+        hi = float(high.iloc[-1])
+        lo = float(low.iloc[-1])
+        v_today = float(vol.iloc[-1])
+        if cl <= 0:
+            return None
+
+        ma20 = sma(close, 20)
+        ma50 = sma(close, 50)
+        ma50_sl = sma_slope_pct(close, 50, 20)
+        ma150 = sma(close, 150)
+        ma150_sl = sma_slope_pct(close, 150, 50)
+        atrp = calc_atr_pct(df, 14)
+        hi20 = rolling_high(high, 20, exclude_today=True)
+        lo20 = rolling_low(low, 20, exclude_today=True)
+        hi60 = rolling_high(high, 60, exclude_today=True)
+        lo60 = rolling_low(low, 60, exclude_today=True)
+        rng20 = range_pct_window(df, 20)
+
+        # 3-month (60-session) structural base depth & higher-low integrity
+        base60_depth_pct = (
+            ((hi60 - lo60) / hi60) * 100.0
+            if (hi60 is not None and lo60 is not None and hi60 > 0)
+            else None
+        )
+        higher_low_60d = bool(
+            lo20 is not None and lo60 is not None and lo20 >= lo60 * PROMO_HL_60D_TOL
+        )
+        ma50_stack_ok = bool(
+            ma50 is not None and ma150 is not None and ma50 > ma150
+            and ma50_sl is not None and ma50_sl > PROMO_MIN_MA50_SLOPE_PCT
+        )
+        strong_base_60d = bool(
+            base60_depth_pct is not None and base60_depth_pct <= PROMO_MAX_BASE60_DEPTH_PCT
+            and higher_low_60d
+            and ma50_stack_ok
+        )
+
+        adv50 = float(vol.iloc[-50:].mean()) if len(vol) >= 50 else None
+        vol_ratio_50 = (v_today / adv50) if (adv50 and adv50 > 0) else 0.0
+        vol_5_50 = (float(vol.iloc[-6:-1].mean()) / adv50) if (adv50 and adv50 > 0 and len(vol) >= 6) else 1.0
+        ut = upper_third_ratio(df.iloc[-1])
+        ut_val = float(ut) if ut is not None else 0.0
+
+        # 52-week range position & returns
+        w250 = min(250, len(df))
+        hi250 = float(high.iloc[-w250:].max())
+        lo250 = float(low.iloc[-w250:].min())
+        pos52 = ((cl - lo250) / (hi250 - lo250) * 100.0) if hi250 > lo250 else 50.0
+        ret30 = (cl / float(close.iloc[-31]) - 1.0) * 100.0 if len(close) >= 31 and float(close.iloc[-31]) > 0 else 0.0
+        ret180 = (cl / float(close.iloc[-181]) - 1.0) * 100.0 if len(close) >= 181 and float(close.iloc[-181]) > 0 else 0.0
+        vs_ma50 = ((cl / ma50 - 1.0) * 100.0) if (ma50 and ma50 > 0) else 0.0
+        vs_ma150 = ((cl / ma150 - 1.0) * 100.0) if (ma150 and ma150 > 0) else 999.0
+        off_hi20 = ((cl / hi20 - 1.0) * 100.0) if (hi20 and hi20 > 0) else 0.0
+
+        # Cumulative zero-crossing-safe volume flow + Chaikin money flow
+        obv_s = obv(close, vol)
+        obv20 = obv_norm_slope_pct(obv_s, 20)
+        obv90 = obv_norm_slope_pct(obv_s, 90)
+        ud20 = up_down_vol_ratio(close, vol, 20)
+
+        rng_bar = (high - low).replace(0.0, np.nan)
+        clv = (((close - low) - (high - close)) / rng_bar).fillna(0.0)
+        v_sum21 = float(vol.tail(21).sum())
+        cmf21 = float((clv * vol).tail(21).sum() / v_sum21) if v_sum21 > 0 else 0.0
+        ad_line = (clv * vol).cumsum()
+        ad30 = obv_norm_slope_pct(ad_line, 30)
+
+        press = signed_volume_pressure(df)
+        ewm10 = ewm_signed_pressure(press, 10) if press is not None else 0.0
+
+        # Higher-lows structure inside the base (last 10d low >= prior 10d low)
+        lo10_now = float(low.iloc[-10:].min())
+        lo10_prev = float(low.iloc[-20:-10].min())
+        higher_low = lo10_now >= lo10_prev * 0.99
+
+        # Pocket pivot check (up day, vol > max down-day vol in prior 10 bars)
+        is_pocket_pivot = False
+        if cl > prev_cl and len(df) >= 12:
+            p_c11 = close.iloc[-12:-1].to_numpy(dtype=float)
+            p_v10 = vol.iloc[-11:-1].to_numpy(dtype=float)
+            dn_mask = np.diff(p_c11) < 0
+            if dn_mask.any():
+                max_dn_v = float(p_v10[dn_mask].max())
+                is_pocket_pivot = max_dn_v > 0 and v_today > max_dn_v
+
+        # Money-flow cleanliness (exact mirror of smart_money & buy_readiness)
+        mf_clean = True
+        if cmf21 <= CMF_DISTRIBUTION_MAX:
+            mf_clean = False
+        if ad30 is not None and ad30 <= AD_SLOPE_DISTRIBUTION_MAX and cmf21 < 0.0:
+            mf_clean = False
+
+        # Stage flags (fall back to direct causal math when stage_results omitted,
+        # e.g. during cold-start prior-bar evaluation)
+        sr = stage_results or {}
+        if "HR" in sr:
+            hr_ok = bool(sr["HR"].passed)
+        else:
+            hr_ok = (ret30 <= 25.0) and (vs_ma50 <= 25.0)
+        dv_ok = bool(sr["DV"].passed) if "DV" in sr else True
+        ltv_ok = bool(sr["LTV"].passed) if "LTV" in sr else (obv90 is None or obv90 >= 0.0)
+        ac_pass = bool(sr["AC"].passed) if "AC" in sr else False
+        cs_pass = bool(sr["CS"].passed) if "CS" in sr else (
+            atrp is not None and atrp <= 5.5 and ma150 is not None and cl > ma150
+        )
+        if "BR" in sr:
+            br_pass = bool(sr["BR"].passed)
+        else:
+            br_pass = bool(hi20 and cl > hi20 and vol_ratio_50 >= 1.3 and ut_val >= 0.67)
+
+        deliv_ok = bool((delivery or {}).get("available"))
+        deliv_pct = _num((delivery or {}).get("latest_pct")) if deliv_ok else None
+        deliv_level = (delivery or {}).get("level") if deliv_ok else None
+        deliv_trend = (delivery or {}).get("trend") if deliv_ok else None
+        deliv_weak = deliv_ok and deliv_level == "weak"
+
+        avwap_90, avwap_90_slope = _compute_avwap_90(df)
+        above_avwap = (avwap_90 is None) or (cl >= avwap_90)
+        rs_60d = _compute_rs_60d(df, index_close)
+        rs_120d = _compute_rs_nd(df, index_close, 120)
+
+        return {
+            "close": cl,
+            "prev_close": prev_cl,
+            "hi20": hi20,
+            "lo20": lo20,
+            "hi60": hi60,
+            "lo60": lo60,
+            "base60_depth_pct": base60_depth_pct,
+            "higher_low_60d": higher_low_60d,
+            "ma50_slope": ma50_sl,
+            "ma50_stack_ok": ma50_stack_ok,
+            "strong_base_60d": strong_base_60d,
+            "ma20": ma20,
+            "ma50": ma50,
+            "ma150": ma150,
+            "ma150_slope": ma150_sl,
+            "atr_pct": atrp,
+            "rng20": rng20,
+            "pos52": pos52,
+            "ret30": ret30,
+            "ret180": ret180,
+            "vs_ma50": vs_ma50,
+            "vs_ma150": vs_ma150,
+            "off_hi20": off_hi20,
+            "vol_ratio_50": vol_ratio_50,
+            "vol_5_50": vol_5_50,
+            "ut_ratio": ut_val,
+            "obv20": obv20,
+            "obv90": obv90,
+            "ud20": ud20 if ud20 is not None else 1.0,
+            "cmf21": cmf21,
+            "ad30": ad30,
+            "ewm10": ewm10 if ewm10 is not None else 0.0,
+            "avwap_90": avwap_90,
+            "avwap_90_slope": avwap_90_slope,
+            "above_avwap": above_avwap,
+            "rs_60d": rs_60d,
+            "rs_120d": rs_120d,
+            "higher_low": higher_low,
+            "is_pocket_pivot": is_pocket_pivot,
+            "mf_clean": mf_clean,
+            "hr_ok": hr_ok,
+            "dv_ok": dv_ok,
+            "ltv_ok": ltv_ok,
+            "ac_pass": ac_pass,
+            "cs_pass": cs_pass,
+            "br_pass": br_pass,
+            "delivery_pct": deliv_pct,
+            "delivery_level": deliv_level,
+            "delivery_trend": deliv_trend,
+            "delivery_weak": deliv_weak,
+        }
+    except Exception:
+        log.exception("compute_bar_snapshot failed")
+        return None
+
+
+def qualifies_for_watchlist(snap: dict) -> bool:
+    """True when `snap` is a genuine EARLY accumulation base (not a late top)."""
+    if not snap:
+        return False
+    atr = snap.get("atr_pct")
+    if not (snap.get("hr_ok") and snap.get("mf_clean") and atr is not None and atr <= QUAL_MAX_ATR_PCT):
+        return False
+    if snap.get("delivery_weak"):
+        return False
+    vs150 = snap.get("vs_ma150", 999.0)
+    if not (QUAL_MIN_VS_MA150_PCT <= vs150 <= QUAL_MAX_VS_MA150_PCT):
+        return False
+    ma150_sl = snap.get("ma150_slope")
+    if ma150_sl is None or ma150_sl < QUAL_MIN_MA150_SLOPE_PCT:
+        return False
+    if snap.get("ret180", 999.0) > QUAL_MAX_RET_180D_PCT:
+        return False
+    if snap.get("pos52", 999.0) > QUAL_MAX_POS_52W_PCT:
+        return False
+    rng20 = snap.get("rng20")
+    if rng20 is None or rng20 > QUAL_MAX_RANGE_20D:
+        return False
+
+    quiet_ok = (
+        snap.get("vol_5_50", 9.0) <= QUAL_QUIET_VOL_5_50_MAX
+        or bool(snap.get("ac_pass"))
+        or bool(snap.get("cs_pass"))
+    )
+    obv20 = snap.get("obv20")
+    obv90 = snap.get("obv90")
+    cmf = snap.get("cmf21")
+    flow_ok = (
+        (
+            (obv20 is not None and obv20 > 0.0)
+            or snap.get("ud20", 0.0) >= QUAL_UD20_MIN
+            or snap.get("ewm10", 0.0) > QUAL_EWM10_MIN
+        )
+        and (obv90 is not None and obv90 >= 0.0)
+        and (cmf is None or cmf >= QUAL_CMF_MIN)
+    )
+    return bool(quiet_ok and flow_ok)
+
+
+def check_drop_reason(entry: dict, snap: dict) -> Optional[str]:
+    """Return drop reason key if a watched stock invalidated its base, else None."""
+    cl = snap["close"]
+    support = float(entry.get("support_floor") or 0.0)
+    if support > 0 and cl < support * SUPPORT_BREAK_BUFFER:
+        return "broke_support"
+    if int(entry.get("mf_bad_streak") or 0) >= MF_DROP_STREAK:
+        return "money_flow_dist"
+    if int(entry.get("delivery_weak_streak") or 0) >= DELIVERY_CHURN_DROP_STREAK:
+        return "delivery_churn"
+    obv90 = snap.get("obv90")
+    obv20 = snap.get("obv20")
+    if (obv90 is not None and obv90 < DROP_OBV90_MAX) and (obv20 is not None and obv20 < 0.0):
+        return "flow_turned_negative"
+    ma150_sl = snap.get("ma150_slope")
+    if ma150_sl is not None and ma150_sl < DROP_MA150_SLOPE_MIN:
+        return "ma150_falling"
+    ma150 = snap.get("ma150")
+    if ma150 is not None and ma150 > 0 and cl < ma150 * DROP_BELOW_MA150_MULT:
+        return "below_ma150_floor"
+    atr = snap.get("atr_pct")
+    if atr is None or atr > DROP_MAX_ATR_PCT:
+        return "vol_blowout"
+    if not snap.get("hr_ok"):
+        return "ran_away_extended"
+    if int(entry.get("days_watched") or 0) >= MAX_WATCH_DAYS:
+        return "stale_base"
+    return None
+
+
+def check_promotion_trigger(entry: dict, snap: dict) -> Optional[str]:
+    """Return 'breakout' | 'pocket_pivot' when a watched stock is ready to
+    PROMOTE to an actionable BUY today, else None."""
+    min_days = effective_min_watch_days()
+    if int(entry.get("days_watched") or 0) < min_days:
+        return None
+    cl = snap["close"]
+    ma150 = snap.get("ma150")
+    ma150_sl = snap.get("ma150_slope")
+    if ma150 is None or cl <= ma150 or ma150_sl is None or ma150_sl < MA150_SLOPE_MIN:
+        return None
+    if not (snap.get("hr_ok") and snap.get("dv_ok") and snap.get("ltv_ok") and snap.get("mf_clean")):
+        return None
+    if snap.get("delivery_weak"):
+        return None
+    atr = snap.get("atr_pct")
+    if atr is None or atr > PROMO_MAX_ATR_PCT:
+        return None
+    if snap.get("vs_ma50", 999.0) > PROMO_MAX_VS_MA50_PCT:
+        return None
+    obv90 = snap.get("obv90")
+    obv20 = snap.get("obv20")
+    cmf = snap.get("cmf21")
+    if obv90 is None or obv90 <= 0.0:
+        return None
+    if obv20 is not None and obv20 <= 0.0:
+        return None
+    if cmf is not None and cmf < 0.0:
+        return None
+
+    # Verified Strong-Base & Stage-2 Momentum guard (4-year 89-Top350 benchmark:
+    # 6m Win 70.3%->80.3%, Mean +11.2%->+14.9%, <=-15% 9.3%->2.6%; 2025-26 OOS
+    # Win 65.6%->74.4%). Requires contained 60d base (<=28% depth) with higher
+    # lows (lo20 >= lo60*0.995) and MA50 > MA150 & rising. Reversible via
+    # STOCKYA_STRONG_BASE_GUARD=0. Fails open on minimal synthetic snapshots
+    # that omit the optional keys.
+    if strong_base_guard_enabled():
+        b60_d = snap.get("base60_depth_pct")
+        if b60_d is not None and float(b60_d) > PROMO_MAX_BASE60_DEPTH_PCT:
+            return None
+        if "higher_low_60d" in snap and snap.get("higher_low_60d") is False:
+            return None
+        ma50 = snap.get("ma50")
+        ma50_sl = snap.get("ma50_slope")
+        if ma50 is not None and ma150 is not None and float(ma50) <= float(ma150):
+            return None
+        if ma50_sl is not None and float(ma50_sl) <= PROMO_MIN_MA50_SLOPE_PCT:
+            return None
+
+    # Verified pure volume-cost-basis guard (PRINCIPLES §2.3): close >= base-low
+    # AVWAP-90 and AVWAP-90 non-declining (30-stock offline benchmark: Win 71->74%,
+    # Stop 29->26%, T2 38->42%, E[R] +0.46->+0.54R, OFF win 75->83%).
+    if avwap_promo_guard_enabled():
+        avwap = snap.get("avwap_90")
+        avwap_sl = snap.get("avwap_90_slope")
+        if avwap is not None and cl < avwap:
+            return None
+        if avwap is not None and avwap_sl is not None and avwap_sl < 0.0:
+            return None
+
+    # Ignition candle quality (up-day, upper 40% close, healthy non-climax volume)
+    vol_r = snap.get("vol_ratio_50", 0.0)
+    if not (
+        cl > snap.get("prev_close", cl)
+        and snap.get("ut_ratio", 0.0) >= PROMO_MIN_CLOSE_LOC
+        and PROMO_MIN_VOL_RATIO_50 <= vol_r <= PROMO_MAX_VOL_RATIO_50
+    ):
+        return None
+
+    if snap.get("br_pass"):
+        return "breakout"
+
+    ma20 = snap.get("ma20")
+    if (
+        snap.get("is_pocket_pivot")
+        and snap.get("off_hi20", -99.0) >= PROMO_PP_MAX_BELOW_PIVOT_PCT
+        and (ma20 is None or cl >= ma20)
+    ):
+        return "pocket_pivot"
+    return None
+
+
+def compute_watch_score(snap: dict, days_watched: int) -> float:
+    """0-100 quality score for sorting the Active Accumulation Watchlist.
+
+    Rewards early tight bases with rising flow, higher lows, delivery strength,
+    and proximity to the breakout pivot (pure volume + price structure).
+    """
+    score = 0.0
+    # 1. Tightness (up to 25 pts): narrower 20d range = cleaner coil
+    rng20 = snap.get("rng20") or 0.14
+    score += max(0.0, min(25.0, (1.0 - rng20 / max(QUAL_MAX_RANGE_20D, 0.01)) * 25.0 + 5.0))
+    # 2. Recent emerging flow (up to 25 pts): OBV-20d + CMF-21d + EWM signed pressure
+    obv20 = snap.get("obv20") or 0.0
+    cmf = snap.get("cmf21") or 0.0
+    ewm10 = snap.get("ewm10") or 0.0
+    score += max(0.0, min(12.0, obv20 / 2.5))
+    score += max(0.0, min(8.0, (cmf + 0.05) * 40.0))
+    score += max(0.0, min(5.0, ewm10 * 25.0))
+    # 3. Structural earliness + higher lows (up to 20 pts)
+    pos52 = snap.get("pos52") or 80.0
+    score += max(0.0, min(10.0, (85.0 - pos52) / 5.0))
+    if snap.get("higher_low"):
+        score += 10.0
+    # 4. Persistence / readiness on watchlist (up to 15 pts)
+    score += min(15.0, (days_watched / max(effective_min_watch_days(), 1)) * 10.0 + (5.0 if snap.get("off_hi20", -10.0) >= -4.0 else 0.0))
+    # 5. NSE delivery confirmation when present (up to 15 pts)
+    dp = snap.get("delivery_pct")
+    if dp is not None:
+        if dp >= 60.0:
+            score += 12.0
+        elif dp >= 50.0:
+            score += 8.0
+        elif dp >= 40.0:
+            score += 4.0
+        if snap.get("delivery_trend") == "rising":
+            score += 3.0
+    elif snap.get("ac_pass"):
+        score += 8.0
+    return round(max(0.0, min(100.0, score)), 1)
+
+
+def _seed_prior_watch_entry(
+    symbol: str,
+    df: pd.DataFrame,
+    today_iso: str,
+) -> Optional[dict]:
+    """Cold-start helper (strictly causal — reads ONLY bars strictly before today).
+
+    When the persistent watchlist JSON is brand new (or missing `symbol` on
+    first launch), walks backwards up to COLD_START_LOOKBACK_BARS prior sessions
+    to find whether `symbol` ALREADY established a clean early-accumulation base
+    holding support over the last N sessions. Returns a pre-seeded entry dict
+    ending at yesterday's bar (ready for today's transition check), or None.
+    """
+    if df is None or len(df) < 205:
+        return None
+    n = len(df)
+    start_idx = max(200, n - 1 - COLD_START_LOOKBACK_BARS)
+    seeded: Optional[dict] = None
+    for idx in range(start_idx, n - 1):  # strictly prior bars (never today!)
+        sub = df.iloc[: idx + 1]
+        snap = compute_bar_snapshot(sub)
+        if snap is None:
+            seeded = None
+            continue
+        dt_iso = sub.index[-1].strftime("%Y-%m-%d") if hasattr(sub.index[-1], "strftime") else today_iso
+        if seeded is None:
+            if qualifies_for_watchlist(snap):
+                seeded = {
+                    "symbol": symbol,
+                    "added_date": dt_iso,
+                    "added_price": round(snap["close"], 2),
+                    "added_pos52": round(snap["pos52"], 1),
+                    "added_vs_ma150": round(snap["vs_ma150"], 1),
+                    "support_floor": round(snap["lo20"] or snap["close"] * 0.92, 2),
+                    "days_watched": 1,
+                    "mf_bad_streak": 0,
+                    "delivery_weak_streak": 0,
+                    "last_seen_date": dt_iso,
+                }
+        else:
+            seeded["mf_bad_streak"] = 0 if snap["mf_clean"] else seeded["mf_bad_streak"] + 1
+            if check_drop_reason(seeded, snap) is not None:
+                seeded = None
+            else:
+                seeded["days_watched"] += 1
+                seeded["last_seen_date"] = dt_iso
+    return seeded
+
+
+# --------------------------------------------------------------------------- #
+# Persistent JSON store (atomic write, idempotent on same-day refresh)
+# --------------------------------------------------------------------------- #
+
+def _empty_state() -> dict:
+    return {
+        "schema_version": 2,
+        "last_updated_date": None,
+        "active": {},             # symbol -> watchlist entry dict
+        "active_buys": {},        # symbol -> persistent active BUY dict
+        "cooldowns": {},          # symbol -> {"remaining_sessions": int, "reason": str, "date": str}
+        "recent_drops": [],       # newest first, capped at MAX_RECENT_DROPS
+        "recent_promotions": [],  # newest first, capped at MAX_RECENT_DROPS
+        "recent_failed_buys": [], # newest first, capped at MAX_RECENT_DROPS
+    }
+
+
+def load_state(path: Optional[Path] = None) -> dict:
+    p = path or WATCHLIST_PATH
+    if not p.exists():
+        return _empty_state()
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return _empty_state()
+        base = _empty_state()
+        base.update(raw)
+        for k in ("active", "active_buys", "cooldowns"):
+            if not isinstance(base.get(k), dict):
+                base[k] = {}
+        for k in ("recent_drops", "recent_promotions", "recent_failed_buys"):
+            if not isinstance(base.get(k), list):
+                base[k] = []
+        base["schema_version"] = 2
+        return base
+    except Exception:
+        log.exception("failed to read %s; starting fresh", p)
+        return _empty_state()
+
+
+def save_state(state: dict, path: Optional[Path] = None) -> Path:
+    p = path or WATCHLIST_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+    return p
+
+
+# --------------------------------------------------------------------------- #
+# Structured numeric technical readout + Persistent Active BUY evaluation
+# --------------------------------------------------------------------------- #
+
+def build_technical_metrics(snap: dict) -> dict:
+    """Compact deterministic numeric metrics for click-to-inspect UI drawer."""
+    return {
+        "close": _rd(snap.get("close"), 2),
+        "ma20": _rd(snap.get("ma20"), 2),
+        "ma50": _rd(snap.get("ma50"), 2),
+        "ma50_slope_pct": _rd(snap.get("ma50_slope"), 2),
+        "ma150": _rd(snap.get("ma150"), 2),
+        "vs_ma50_pct": _rd(snap.get("vs_ma50"), 1),
+        "vs_ma150_pct": _rd(snap.get("vs_ma150"), 1),
+        "ma150_slope_pct": _rd(snap.get("ma150_slope"), 2),
+        "pos_52w_pct": _rd(snap.get("pos52"), 1),
+        "ret_30d_pct": _rd(snap.get("ret30"), 1),
+        "ret_180d_pct": _rd(snap.get("ret180"), 1),
+        "range_20d_pct": _rd((snap.get("rng20") or 0.0) * 100.0, 1),
+        "base60_depth_pct": _rd(snap.get("base60_depth_pct"), 1),
+        "lo60": _rd(snap.get("lo60"), 2),
+        "higher_low_60d": bool(snap.get("higher_low_60d")) if "higher_low_60d" in snap else None,
+        "atr_pct": _rd(snap.get("atr_pct"), 2),
+        "hi20": _rd(snap.get("hi20"), 2),
+        "lo20": _rd(snap.get("lo20"), 2),
+        "off_hi20_pct": _rd(snap.get("off_hi20"), 1),
+        "vol_ratio_50": _rd(snap.get("vol_ratio_50"), 2),
+        "vol_5_50": _rd(snap.get("vol_5_50"), 2),
+        "ut_ratio": _rd(snap.get("ut_ratio"), 2),
+        "obv_20d": _rd(snap.get("obv20"), 1),
+        "obv_90d": _rd(snap.get("obv90"), 1),
+        "ud_20d": _rd(snap.get("ud20"), 2),
+        "cmf_21d": _rd(snap.get("cmf21"), 3),
+        "ad_30d": _rd(snap.get("ad30"), 1),
+        "ewm_10": _rd(snap.get("ewm10"), 3),
+        "avwap_90": _rd(snap.get("avwap_90"), 2),
+        "avwap_90_slope": _rd(snap.get("avwap_90_slope"), 2),
+        "rs_60d": _rd(snap.get("rs_60d"), 1),
+        "rs_120d": _rd(snap.get("rs_120d"), 1),
+        "delivery_pct": _rd(snap.get("delivery_pct"), 1),
+        "delivery_trend": snap.get("delivery_trend"),
+        "flags": {
+            "hr": bool(snap.get("hr_ok")),
+            "dv": bool(snap.get("dv_ok")),
+            "ltv": bool(snap.get("ltv_ok")),
+            "mf": bool(snap.get("mf_clean")),
+            "ac": bool(snap.get("ac_pass")),
+            "cs": bool(snap.get("cs_pass")),
+            "br": bool(snap.get("br_pass")),
+            "pp": bool(snap.get("is_pocket_pivot")),
+            "sb": bool(snap.get("strong_base_60d")),
+        },
+    }
+
+
+def assess_active_buy_flow(snap: dict) -> str:
+    """Return 'selling_warning' when institutional distribution appears, else 'intact'."""
+    if not snap.get("mf_clean"):
+        return "selling_warning"
+    if snap.get("delivery_weak"):
+        return "selling_warning"
+    obv20 = snap.get("obv20")
+    cmf = snap.get("cmf21")
+    if obv20 is not None and obv20 < 0.0 and cmf is not None and cmf < -0.05:
+        return "selling_warning"
+    avwap = snap.get("avwap_90")
+    if avwap is not None and snap["close"] < avwap:
+        return "selling_warning"
+    return "intact"
+
+
+def check_active_buy_exit(buy_entry: dict, snap: dict) -> Optional[str]:
+    """Return failure/eviction reason key for a Persistent Active BUY, else None.
+
+    Positional 3m-1y lifecycle:
+      - First 10 sessions (`ACTIVE_BUY_EARLY_FAIL_DAYS`): break of 20d base
+        `support_floor * 0.985` evicts immediately as `failed_breakout`.
+      - After day 10: do NOT shake out multi-month leaders on shallow 20d dips
+        above the 50d/150d trend; evict only on genuine structural breakdown
+        (3m base floor broken, 3d distribution below 50d MA, OBV flow reversal
+        below 50d MA, deep 150d MA loss < 92% or MA150 rolling over < -2%, or
+        1-year 250d completion).
+    """
+    cl = snap["close"]
+    days = int(buy_entry.get("days_since_promotion") or 0)
+    support = float(buy_entry.get("support_floor") or 0.0)
+    base60_floor = float(buy_entry.get("base60_floor") or 0.0)
+    ma50 = snap.get("ma50")
+    below_ma50 = (ma50 is None) or (cl < float(ma50))
+
+    if days <= ACTIVE_BUY_EARLY_FAIL_DAYS:
+        if support > 0 and cl < support * SUPPORT_BREAK_BUFFER:
+            return "failed_breakout"
+    else:
+        # Structural 3-month base floor (fallback to 20d support if legacy row has no base60_floor)
+        if base60_floor > 0:
+            if cl < base60_floor * ACTIVE_BUY_BASE60_BREAK_MULT:
+                return "failed_support"
+        elif support > 0 and cl < support * SUPPORT_BREAK_BUFFER:
+            return "failed_support"
+
+    if int(buy_entry.get("mf_bad_streak") or 0) >= MF_DROP_STREAK and below_ma50:
+        return "distribution_exit"
+    obv90 = snap.get("obv90")
+    obv20 = snap.get("obv20")
+    if (obv90 is not None and obv90 < DROP_OBV90_MAX) and (obv20 is not None and obv20 < 0.0) and below_ma50:
+        return "flow_reversal"
+    ma150 = snap.get("ma150")
+    ma150_sl = snap.get("ma150_slope")
+    if (ma150 is not None and ma150 > 0 and cl < ma150 * ACTIVE_BUY_BELOW_MA150_MULT) or (
+        ma150_sl is not None and ma150_sl < DROP_MA150_SLOPE_MIN
+    ):
+        return "trend_broken"
+    if days >= ACTIVE_BUY_MAX_HOLD_DAYS:
+        return "expired_horizon"
+    return None
+
+
+def _refresh_active_buy_fields(buy_entry: dict, snap: dict) -> None:
+    """Update live positional status & numeric technical metrics on an Active BUY."""
+    trig_px = float(buy_entry.get("trigger_price") or snap["close"])
+    cl = float(snap["close"])
+    pct = ((cl / trig_px - 1.0) * 100.0) if trig_px > 0 else 0.0
+    prev_peak = _num(buy_entry.get("peak_pct_since_trigger"))
+    peak = max(prev_peak if prev_peak is not None else pct, pct)
+
+    buy_entry["current_price"] = round(cl, 2)
+    buy_entry["pct_from_trigger"] = round(pct, 1)
+    buy_entry["peak_pct_since_trigger"] = round(peak, 1)
+    buy_entry["entry_status"] = (
+        "safe_entry" if pct <= ACTIVE_BUY_SAFE_BAND_PCT else "missed_early_entry"
+    )
+    buy_entry["flow_status"] = assess_active_buy_flow(snap)
+    buy_entry["safe_entry_max"] = round(trig_px * (1.0 + ACTIVE_BUY_SAFE_BAND_PCT / 100.0), 2)
+    buy_entry["review_zone_20"] = round(trig_px * ACTIVE_BUY_REVIEW_20_MULT, 2)
+    buy_entry["review_zone_30"] = round(trig_px * ACTIVE_BUY_REVIEW_30_MULT, 2)
+    buy_entry["review_zone_25"] = round(trig_px * ACTIVE_BUY_REVIEW_25_MULT, 2)
+    buy_entry["review_zone_50"] = round(trig_px * ACTIVE_BUY_REVIEW_50_MULT, 2)
+    support = float(buy_entry.get("support_floor") or trig_px * 0.92)
+    base60_floor = _num(buy_entry.get("base60_floor"))
+    days = int(buy_entry.get("days_since_promotion") or 0)
+    if days > ACTIVE_BUY_EARLY_FAIL_DAYS and base60_floor is not None and base60_floor > 0:
+        buy_entry["invalidation_floor"] = round(base60_floor * ACTIVE_BUY_BASE60_BREAK_MULT, 2)
+    else:
+        buy_entry["invalidation_floor"] = round(support * SUPPORT_BREAK_BUFFER, 2)
+    buy_entry["avwap_90"] = _rd(snap.get("avwap_90"), 2)
+    buy_entry["rs_60d"] = _rd(snap.get("rs_60d"), 1)
+    buy_entry["rs_120d"] = _rd(snap.get("rs_120d"), 1)
+    buy_entry["base60_depth_pct"] = _rd(snap.get("base60_depth_pct"), 1)
+    buy_entry["obv_20d"] = _rd(snap.get("obv20"), 1)
+    buy_entry["obv_90d"] = _rd(snap.get("obv90"), 1)
+    buy_entry["cmf_21d"] = _rd(snap.get("cmf21"), 3)
+    buy_entry["delivery_pct"] = _rd(snap.get("delivery_pct"), 1)
+    buy_entry["delivery_trend"] = snap.get("delivery_trend")
+    buy_entry["metrics"] = build_technical_metrics(snap)
+
+
+def _discover_missed_eod_dates(
+    results: list[PipelineResult],
+    last_updated_date: Optional[str],
+    today_iso: str,
+) -> list[str]:
+    """Return sorted completed EOD dates strictly between (last_updated_date, today_iso).
+
+    Enables zero-extra-network causal replay when the user opens Stockiya on any
+    day of the week (weekday or weekend) after missing 1..15 sessions.
+    """
+    if not last_updated_date or last_updated_date >= today_iso:
+        return []
+    dates: set[str] = set()
+    for res in results:
+        df = getattr(res, "ohlcv", None)
+        if df is None or df.empty or len(df) < 200:
+            continue
+        try:
+            tail = df.index[-40:]
+            for ts in tail:
+                if hasattr(ts, "strftime"):
+                    iso = ts.strftime("%Y-%m-%d")
+                    if last_updated_date < iso < today_iso:
+                        dates.add(iso)
+        except Exception:
+            continue
+    ordered = sorted(dates)
+    if len(ordered) > MAX_REPLAY_SESSIONS:
+        ordered = ordered[-MAX_REPLAY_SESSIONS:]
+    return ordered
+
+
+def _step_single_day(
+    *,
+    day_iso: str,
+    by_sym: dict[str, PipelineResult],
+    active: dict[str, dict],
+    active_buys: dict[str, dict],
+    cooldowns: dict[str, dict],
+    is_cold_start: bool,
+    same_day_rerun: bool,
+    use_live_stages: bool,
+    delivery_lookup: dict[str, Optional[dict]],
+    index_close: Optional[pd.Series],
+) -> tuple[list[tuple[PipelineResult, dict]], list[dict], list[dict], list[dict], list[str]]:
+    """Execute one strictly causal trading-day transition across all symbols."""
+    # Decrement cooldowns once per new trading day
+    if not same_day_rerun:
+        for sym in list(cooldowns.keys()):
+            rem = int(cooldowns[sym].get("remaining_sessions") or 0) - 1
+            if rem <= 0:
+                cooldowns.pop(sym, None)
+            else:
+                cooldowns[sym] = {**cooldowns[sym], "remaining_sessions": rem}
+
+    promoted_pairs: list[tuple[PipelineResult, dict]] = []
+    promoted_today: list[dict] = []
+    dropped_today: list[dict] = []
+    failed_buys_today: list[dict] = []
+    added_today: list[str] = []
+
+    cutoff_ts = None
+    if not use_live_stages:
+        try:
+            cutoff_ts = pd.Timestamp(day_iso)
+        except Exception:
+            cutoff_ts = None
+
+    for sym, res in by_sym.items():
+        df_full = getattr(res, "ohlcv", None)
+        if df_full is None or df_full.empty or len(df_full) < 200:
+            continue
+
+        if use_live_stages:
+            df = df_full
+            stage_res = getattr(res, "stage_results", None)
+            deliv = delivery_lookup.get(sym)
+        else:
+            if cutoff_ts is None:
+                continue
+            try:
+                idx = df_full.index
+                if getattr(idx, "tz", None) is not None:
+                    cmp_ts = cutoff_ts.tz_localize(idx.tz)
+                else:
+                    cmp_ts = cutoff_ts
+                df = df_full.loc[idx <= cmp_ts]
+            except Exception:
+                continue
+            if len(df) < 200:
+                continue
+            # Ensure the symbol actually has a bar on this replay date
+            last_dt = df.index[-1].strftime("%Y-%m-%d") if hasattr(df.index[-1], "strftime") else None
+            if last_dt != day_iso:
+                continue
+            stage_res = None
+            deliv = None
+
+        snap = compute_bar_snapshot(df, stage_res, deliv, index_close=index_close)
+        if snap is None:
+            continue
+
+        company = (res.snapshot or {}).get("company") or sym
+        sector = (res.snapshot or {}).get("sector") or ""
+
+        # ---- Branch 0: Persistent Active BUY tracking ----
+        buy_entry = active_buys.get(sym)
+        if buy_entry is not None:
+            already_counted = buy_entry.get("last_seen_date") == day_iso
+            if not already_counted:
+                buy_entry["days_since_promotion"] = int(buy_entry.get("days_since_promotion") or 0) + 1
+                buy_entry["mf_bad_streak"] = (
+                    0 if snap["mf_clean"] else int(buy_entry.get("mf_bad_streak") or 0) + 1
+                )
+            exit_reason = check_active_buy_exit(buy_entry, snap)
+            if exit_reason is not None:
+                trig_px = float(buy_entry.get("trigger_price") or snap["close"])
+                chg_pct = ((snap["close"] / trig_px - 1.0) * 100.0) if trig_px > 0 else 0.0
+                fail_rec = {
+                    "symbol": sym,
+                    "company": company,
+                    "sector": sector,
+                    "source": "active_buy",
+                    "added_date": buy_entry.get("promoted_date"),
+                    "promoted_date": buy_entry.get("promoted_date"),
+                    "dropped_date": day_iso,
+                    "days_watched": int(buy_entry.get("days_since_promotion") or 1),
+                    "added_price": round(trig_px, 2),
+                    "drop_price": round(snap["close"], 2),
+                    "change_pct": round(chg_pct, 1),
+                    "reason": exit_reason,
+                    "reason_label": _DROP_REASON_LABELS.get(exit_reason, exit_reason),
+                }
+                failed_buys_today.append(fail_rec)
+                if exit_reason != "expired_horizon":
+                    dropped_today.append(fail_rec)
+                active_buys.pop(sym, None)
+                cooldowns[sym] = {
+                    "remaining_sessions": DROP_REENTRY_COOLDOWN_DAYS,
+                    "reason": exit_reason,
+                    "date": day_iso,
+                }
+                continue
+
+            buy_entry["last_seen_date"] = day_iso
+            buy_entry["company"] = company
+            buy_entry["sector"] = sector
+            _refresh_active_buy_fields(buy_entry, snap)
+            active_buys[sym] = buy_entry
+            continue
+
+        entry = active.get(sym)
+        # On cold start, seed prior clean base days strictly from prior bars
+        if entry is None and is_cold_start and sym not in cooldowns:
+            entry = _seed_prior_watch_entry(sym, df, day_iso)
+            if entry is not None:
+                entry["company"] = company
+                entry["sector"] = sector
+
+        # ---- Branch A: Already actively watched ----
+        if entry is not None:
+            already_counted_today = entry.get("last_seen_date") == day_iso
+
+            # 1. Check PROMOTE -> BUY
+            trig = check_promotion_trigger(entry, snap)
+            if trig is not None:
+                w_score = compute_watch_score(snap, int(entry["days_watched"]))
+                origin = {
+                    "added_date": entry["added_date"],
+                    "added_price": entry["added_price"],
+                    "days_watched": int(entry["days_watched"]),
+                    "trigger_kind": trig,
+                    "support_floor": entry["support_floor"],
+                    "pivot_high": _rd(snap.get("hi20"), 2),
+                    "added_pos52": entry.get("added_pos52"),
+                    "added_vs_ma150": entry.get("added_vs_ma150"),
+                    "vol_ratio_50": _rd(snap.get("vol_ratio_50"), 2),
+                    "watch_score": w_score,
+                }
+                promoted_pairs.append((res, origin))
+                promoted_today.append({
+                    "symbol": sym,
+                    "company": company,
+                    "sector": sector,
+                    "promoted_date": day_iso,
+                    "entry_price": round(snap["close"], 2),
+                    **origin,
+                })
+                # Promote into Persistent Active BUY Board (stays live up to 1 year!)
+                new_buy = {
+                    "symbol": sym,
+                    "company": company,
+                    "sector": sector,
+                    "promoted_date": day_iso,
+                    "trigger_price": round(snap["close"], 2),
+                    "trigger_kind": trig,
+                    "added_date": entry["added_date"],
+                    "added_price": entry["added_price"],
+                    "days_watched": int(entry["days_watched"]),
+                    "support_floor": entry["support_floor"],
+                    "base60_floor": _rd(snap.get("lo60"), 2) or entry["support_floor"],
+                    "pivot_high": _rd(snap.get("hi20"), 2),
+                    "watch_score": w_score,
+                    "days_since_promotion": 0,
+                    "peak_pct_since_trigger": 0.0,
+                    "mf_bad_streak": 0,
+                    "last_seen_date": day_iso,
+                }
+                _refresh_active_buy_fields(new_buy, snap)
+                active_buys[sym] = new_buy
+
+                active.pop(sym, None)
+                cooldowns[sym] = {
+                    "remaining_sessions": PROMO_REENTRY_COOLDOWN_DAYS,
+                    "reason": "promoted",
+                    "date": day_iso,
+                }
+                continue
+
+            # 2. Update hysteresis streaks & check DROP invalidations
+            if not already_counted_today:
+                entry["mf_bad_streak"] = 0 if snap["mf_clean"] else int(entry.get("mf_bad_streak") or 0) + 1
+                entry["delivery_weak_streak"] = (
+                    int(entry.get("delivery_weak_streak") or 0) + 1
+                    if snap.get("delivery_weak")
+                    else 0
+                )
+
+            drop_key = check_drop_reason(entry, snap)
+            if drop_key is not None:
+                added_px = float(entry.get("added_price") or snap["close"])
+                chg_pct = ((snap["close"] / added_px - 1.0) * 100.0) if added_px > 0 else 0.0
+                drop_rec = {
+                    "symbol": sym,
+                    "company": company,
+                    "sector": sector,
+                    "source": "watchlist",
+                    "added_date": entry.get("added_date"),
+                    "dropped_date": day_iso,
+                    "days_watched": int(entry.get("days_watched") or 1),
+                    "added_price": round(added_px, 2),
+                    "drop_price": round(snap["close"], 2),
+                    "change_pct": round(chg_pct, 1),
+                    "reason": drop_key,
+                    "reason_label": _DROP_REASON_LABELS.get(drop_key, drop_key),
+                }
+                dropped_today.append(drop_rec)
+                active.pop(sym, None)
+                cooldowns[sym] = {
+                    "remaining_sessions": DROP_REENTRY_COOLDOWN_DAYS,
+                    "reason": drop_key,
+                    "date": day_iso,
+                }
+                continue
+
+            # 3. Still healthy -> keep watching
+            if not already_counted_today:
+                entry["days_watched"] = int(entry.get("days_watched") or 0) + 1
+            entry["last_seen_date"] = day_iso
+            entry["company"] = company
+            entry["sector"] = sector
+            _refresh_display_fields(entry, snap)
+            active[sym] = entry
+            continue
+
+        # ---- Branch B: Not yet watched -> check QUALIFY ----
+        if sym in cooldowns:
+            continue
+        if qualifies_for_watchlist(snap):
+            new_entry = {
+                "symbol": sym,
+                "company": company,
+                "sector": sector,
+                "added_date": day_iso,
+                "added_price": round(snap["close"], 2),
+                "added_pos52": round(snap["pos52"], 1),
+                "added_vs_ma150": round(snap["vs_ma150"], 1),
+                "support_floor": round(snap["lo20"] or snap["close"] * 0.92, 2),
+                "days_watched": 1,
+                "mf_bad_streak": 0,
+                "delivery_weak_streak": 0,
+                "last_seen_date": day_iso,
+            }
+            _refresh_display_fields(new_entry, snap)
+            active[sym] = new_entry
+            added_today.append(sym)
+
+    return promoted_pairs, promoted_today, dropped_today, failed_buys_today, added_today
+
+
+# --------------------------------------------------------------------------- #
+# Main daily transition — called once per orchestrator run (with any-day replay)
+# --------------------------------------------------------------------------- #
+
+def update_watchlist_from_run(
+    *,
+    today_iso: str,
+    results: list[PipelineResult],
+    delivery_lookup: Optional[dict[str, dict]] = None,
+    index_close: Optional[pd.Series] = None,
+    state_path: Optional[Path] = None,
+    persist: bool = True,
+) -> tuple[list[tuple[PipelineResult, dict]], dict]:
+    """Run causal EOD transitions over all scanned PipelineResults.
+
+    Automatically replays any missed completed EOD trading days strictly between
+    `state["last_updated_date"]` and `today_iso` in chronological order using the
+    already-fetched OHLCV frames (zero extra network calls), so opening Stockiya
+    on any weekday or weekend never misses mid-week Watchlist or BUY transitions.
+    """
+    state = load_state(state_path)
+    last_updated = state.get("last_updated_date")
+    is_cold_start = last_updated is None
+    same_day_rerun = last_updated == today_iso
+
+    active: dict[str, dict] = dict(state.get("active") or {})
+    active_buys: dict[str, dict] = dict(state.get("active_buys") or {})
+    cooldowns: dict[str, dict] = dict(state.get("cooldowns") or {})
+    by_sym: dict[str, PipelineResult] = {r.symbol: r for r in results}
+
+    # Resolve delivery advisories lazily if caller didn't pre-supply them
+    if delivery_lookup is None:
+        delivery_lookup = {}
+        try:
+            from .delivery import delivery_advisory
+            for sym in by_sym:
+                try:
+                    delivery_lookup[sym] = delivery_advisory(sym)
+                except Exception:
+                    delivery_lookup[sym] = None
+        except Exception:
+            delivery_lookup = {}
+
+    # Any-day multi-session causal replay for missed trading days
+    replayed_dates = _discover_missed_eod_dates(results, last_updated, today_iso)
+    replayed_drops: list[dict] = []
+    replayed_promos: list[dict] = []
+    replayed_failed_buys: list[dict] = []
+
+    for r_iso in replayed_dates:
+        _, r_promos, r_drops, r_fails, _ = _step_single_day(
+            day_iso=r_iso,
+            by_sym=by_sym,
+            active=active,
+            active_buys=active_buys,
+            cooldowns=cooldowns,
+            is_cold_start=False,
+            same_day_rerun=False,
+            use_live_stages=False,
+            delivery_lookup=delivery_lookup,
+            index_close=index_close,
+        )
+        replayed_drops = r_drops + replayed_drops
+        replayed_promos = r_promos + replayed_promos
+        replayed_failed_buys = r_fails + replayed_failed_buys
+
+    if replayed_dates:
+        log.info(
+            "  Accumulation Watchlist replayed %d missed session(s) (%s..%s): "
+            "+%d promo, %d drop, %d failed buy",
+            len(replayed_dates),
+            replayed_dates[0],
+            replayed_dates[-1],
+            len(replayed_promos),
+            len(replayed_drops),
+            len(replayed_failed_buys),
+        )
+
+    # Final live EOD step for `today_iso`
+    promoted_pairs, promoted_today, dropped_today, failed_buys_today, added_today = _step_single_day(
+        day_iso=today_iso,
+        by_sym=by_sym,
+        active=active,
+        active_buys=active_buys,
+        cooldowns=cooldowns,
+        is_cold_start=is_cold_start and not replayed_dates,
+        same_day_rerun=same_day_rerun and not replayed_dates,
+        use_live_stages=True,
+        delivery_lookup=delivery_lookup,
+        index_close=index_close,
+    )
+
+    # Sort promoted candidates strongest-first (breakout > pocket_pivot, then watch_score + composite)
+    promoted_pairs.sort(
+        key=lambda pair: (
+            1 if pair[1].get("trigger_kind") == "breakout" else 0,
+            float(pair[1].get("watch_score") or 0.0),
+            float(getattr(pair[0], "composite_score", 0.0) or 0.0),
+        ),
+        reverse=True,
+    )
+
+    # Sort Persistent Active BUYs: SAFE_ENTRY first, then newest promoted_date, then watch_score
+    active_buys_sorted = sorted(
+        active_buys.values(),
+        key=lambda b: (
+            1 if b.get("entry_status") == "safe_entry" else 0,
+            1 if b.get("flow_status") == "intact" else 0,
+            str(b.get("promoted_date") or ""),
+            float(b.get("watch_score") or 0.0),
+        ),
+        reverse=True,
+    )
+
+    min_days = effective_min_watch_days()
+    # Sort active watchlist for display: armed (>= min_days) + highest watch_score first
+    active_sorted = sorted(
+        active.values(),
+        key=lambda e: (
+            1 if int(e.get("days_watched") or 0) >= min_days else 0,
+            float(e.get("watch_score") or 0.0),
+            -(abs(float(e.get("distance_to_pivot_pct") or 99.0))),
+        ),
+        reverse=True,
+    )
+
+    # Update rolling history logs (deduplicated by symbol+date on same-day refresh)
+    new_drops_all = dropped_today + replayed_drops
+    new_drop_keys = {(d.get("dropped_date"), d.get("symbol")) for d in new_drops_all}
+    prior_drops = [
+        d for d in (state.get("recent_drops") or [])
+        if (d.get("dropped_date"), d.get("symbol")) not in new_drop_keys
+    ]
+    recent_drops = (new_drops_all + prior_drops)[:MAX_RECENT_DROPS]
+
+    new_promos_all = promoted_today + replayed_promos
+    new_promo_keys = {(p.get("promoted_date"), p.get("symbol")) for p in new_promos_all}
+    prior_promos = [
+        p for p in (state.get("recent_promotions") or [])
+        if (p.get("promoted_date"), p.get("symbol")) not in new_promo_keys
+    ]
+    recent_promotions = (new_promos_all + prior_promos)[:MAX_RECENT_DROPS]
+
+    new_fails_all = failed_buys_today + replayed_failed_buys
+    new_fail_keys = {(f.get("dropped_date"), f.get("symbol")) for f in new_fails_all}
+    prior_fails = [
+        f for f in (state.get("recent_failed_buys") or [])
+        if (f.get("dropped_date"), f.get("symbol")) not in new_fail_keys
+    ]
+    recent_failed_buys = (new_fails_all + prior_fails)[:MAX_RECENT_DROPS]
+
+    new_state = {
+        "schema_version": 2,
+        "last_updated_date": today_iso,
+        "updated_at": datetime.now(IST).isoformat(timespec="seconds"),
+        "active": active,
+        "active_buys": active_buys,
+        "cooldowns": cooldowns,
+        "recent_drops": recent_drops,
+        "recent_promotions": recent_promotions,
+        "recent_failed_buys": recent_failed_buys,
+    }
+    if persist:
+        save_state(new_state, state_path)
+
+    armed_count = sum(1 for e in active_sorted if int(e.get("days_watched") or 0) >= min_days)
+    safe_entry_cnt = sum(1 for b in active_buys_sorted if b.get("entry_status") == "safe_entry")
+    missed_entry_cnt = len(active_buys_sorted) - safe_entry_cnt
+    closest = None
+    armed_list = [e for e in active_sorted if int(e.get("days_watched") or 0) >= min_days]
+    if armed_list:
+        closest_entry = max(armed_list, key=lambda e: float(e.get("distance_to_pivot_pct") or -99.0))
+        closest = {
+            "symbol": closest_entry["symbol"],
+            "distance_to_pivot_pct": closest_entry.get("distance_to_pivot_pct"),
+            "pivot_high": closest_entry.get("pivot_high"),
+        }
+
+    snapshot = {
+        "date": today_iso,
+        "min_watch_days": min_days,
+        "max_watch_days": MAX_WATCH_DAYS,
+        "max_hold_days": ACTIVE_BUY_MAX_HOLD_DAYS,
+        "safe_entry_band_pct": ACTIVE_BUY_SAFE_BAND_PCT,
+        "active_buys": active_buys_sorted,
+        "active": active_sorted[:MAX_ACTIVE_DISPLAY],
+        "promoted_today": promoted_today,
+        "dropped_today": dropped_today,
+        "failed_buys_today": failed_buys_today,
+        "recent_drops": recent_drops[:12],
+        "recent_failed_buys": recent_failed_buys[:10],
+        "replayed_dates": replayed_dates,
+        "stats": {
+            "active_buys_total": len(active_buys_sorted),
+            "safe_entry_count": safe_entry_cnt,
+            "missed_entry_count": missed_entry_cnt,
+            "failed_buys_today": len(failed_buys_today),
+            "replayed_sessions": len(replayed_dates),
+            "active_total": len(active_sorted),
+            "armed_for_breakout": armed_count,
+            "building_base": len(active_sorted) - armed_count,
+            "added_today": len(added_today),
+            "dropped_today": len(dropped_today),
+            "promoted_today": len(promoted_today),
+            "closest_to_pivot": closest,
+        },
+    }
+    return promoted_pairs, snapshot
+
+
+def _refresh_display_fields(entry: dict, snap: dict) -> None:
+    """Attach live display metrics onto a watchlist entry (mutates in place)."""
+    days = int(entry.get("days_watched") or 1)
+    entry["current_price"] = round(snap["close"], 2)
+    entry["pivot_high"] = _rd(snap.get("hi20"), 2)
+    entry["distance_to_pivot_pct"] = _rd(snap.get("off_hi20"), 2)
+    entry["pos_52w_pct"] = _rd(snap.get("pos52"), 1)
+    entry["vs_ma150_pct"] = _rd(snap.get("vs_ma150"), 1)
+    entry["atr_pct"] = _rd(snap.get("atr_pct"), 2)
+    entry["range_20d_pct"] = _rd((snap.get("rng20") or 0.0) * 100.0, 1)
+    entry["obv_20d"] = _rd(snap.get("obv20"), 1)
+    entry["obv_90d"] = _rd(snap.get("obv90"), 1)
+    entry["cmf_21d"] = _rd(snap.get("cmf21"), 3)
+    entry["avwap_90"] = _rd(snap.get("avwap_90"), 2)
+    entry["rs_60d"] = _rd(snap.get("rs_60d"), 1)
+    entry["higher_low"] = bool(snap.get("higher_low"))
+    entry["base60_depth_pct"] = _rd(snap.get("base60_depth_pct"), 1)
+    entry["higher_low_60d"] = bool(snap.get("higher_low_60d"))
+    entry["strong_base_60d"] = bool(snap.get("strong_base_60d"))
+    entry["rs_120d"] = _rd(snap.get("rs_120d"), 1)
+    entry["delivery_pct"] = _rd(snap.get("delivery_pct"), 1)
+    entry["delivery_trend"] = snap.get("delivery_trend")
+    entry["armed"] = days >= effective_min_watch_days()
+    entry["watch_score"] = compute_watch_score(snap, days)
+    added_px = float(entry.get("added_price") or snap["close"])
+    entry["since_added_pct"] = round((snap["close"] / added_px - 1.0) * 100.0, 1) if added_px > 0 else 0.0
+    entry["metrics"] = build_technical_metrics(snap)

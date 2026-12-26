@@ -539,6 +539,86 @@ def latest_market_pcts() -> list[float]:
     return [r["deliv_pct"] for r in rows.values()]
 
 
+def _week_ending_friday(iso_date: str) -> str:
+    """Map any trade date YYYY-MM-DD to its Friday week-ending ISO date."""
+    d = date.fromisoformat(iso_date)
+    days_to_fri = 4 - d.weekday()
+    if days_to_fri < 0:
+        days_to_fri += 7
+    return (d + timedelta(days=days_to_fri)).isoformat()
+
+
+def all_weekly_delivery_ratios(as_of_week_ending: Optional[str] = None) -> dict[str, dict]:
+    """Batch volume-weighted weekly NSE delivery % per symbol (display-only, NO veto).
+
+    Computes exact `sum(deliverable_qty) / sum(traded_qty) * 100` across all
+    available sessions in each Friday-ending trading week (per NSE EOD CM spec),
+    rather than an unweighted mean of daily percentages.
+
+    Returns `{'SYM.NS': {'weekly_delivery_pct', 'deliverable_qty', 'traded_qty',
+    'sessions', 'week_ending', 'prior_median_pct'}}`. Empty dict if no files exist.
+    """
+    files = _all_files()
+    if not files:
+        return {}
+
+    # sym -> week_ending_iso -> [deliverable_sum, traded_sum, session_count]
+    buckets: dict[str, dict[str, list[int]]] = {}
+    for d_iso, p in files:
+        try:
+            wk_end = _week_ending_friday(d_iso)
+        except ValueError:
+            continue
+        if as_of_week_ending and wk_end > as_of_week_ending:
+            continue
+        try:
+            rows = _parse_rows(p.read_text(encoding="utf-8", errors="ignore").splitlines())
+        except OSError:
+            continue
+        for sym, row in rows.items():
+            traded = int(row.get("traded") or 0)
+            deliv = int(row.get("deliverable") or 0)
+            if traded <= 0:
+                continue
+            sym_b = buckets.setdefault(sym, {})
+            acc = sym_b.setdefault(wk_end, [0, 0, 0])
+            acc[0] += deliv
+            acc[1] += traded
+            acc[2] += 1
+
+    import statistics as _st
+
+    out: dict[str, dict] = {}
+    for sym, wk_map in buckets.items():
+        weeks_sorted = sorted(wk_map.keys())
+        if not weeks_sorted:
+            continue
+        target_wk = (
+            as_of_week_ending
+            if (as_of_week_ending and as_of_week_ending in wk_map)
+            else weeks_sorted[-1]
+        )
+        d_sum, t_sum, sess = wk_map[target_wk]
+        if t_sum <= 0:
+            continue
+        wk_pct = round(100.0 * d_sum / t_sum, 1)
+        prior_pcts = [
+            100.0 * wk_map[w][0] / wk_map[w][1]
+            for w in weeks_sorted
+            if w < target_wk and wk_map[w][1] > 0
+        ]
+        prior_med = round(_st.median(prior_pcts[-10:]), 1) if prior_pcts else None
+        out[f"{sym}.NS"] = {
+            "weekly_delivery_pct": wk_pct,
+            "deliverable_qty": d_sum,
+            "traded_qty": t_sum,
+            "sessions": sess,
+            "week_ending": target_wk,
+            "prior_median_pct": prior_med,
+        }
+    return out
+
+
 if __name__ == "__main__":
     # Manual fetch + status:  python -m backend.delivery
     # (No-op behind a firewall — run where NSE is reachable, then copy

@@ -27,6 +27,7 @@ All inputs come from a daily OHLCV DataFrame: Open, High, Low, Close, Volume.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Literal, Optional
 
@@ -40,6 +41,21 @@ Verdict = Literal["accumulating", "neutral", "distributing", "unknown"]
 SignalState = Literal["bullish", "neutral", "bearish"]
 WyckoffPhase = Literal["accumulation", "markup", "distribution", "markdown", "indeterminate"]
 EntryTiming = Literal["early", "mid", "late", "missed", "unknown"]
+
+# Stage-2 continuation reset tunables (2026-12-11).
+# A multi-leg Stage-2 leader whose 6-month return exceeds +35% is NOT
+# automatically "late" if it has paused/reset near its 50d MA with rising
+# normalized 90d OBV and no Stage-3 top or distribution footprint.
+# Reversible via STOCKYA_STAGE2_CONTINUATION=0.
+STAGE2_CONT_OBV_90D_MIN: float = 5.0          # tunable — min normalized OBV-90d %
+STAGE2_CONT_MAX_EXT_MA50_PCT: float = 20.0    # tunable — max % above 50d MA
+STAGE2_CONT_MAX_30D_PCT: float = 22.0         # tunable — max 30d run (below HR 25%)
+
+
+def _stage2_continuation_enabled() -> bool:
+    return os.environ.get("STOCKYA_STAGE2_CONTINUATION", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
 
 # Stan Weinstein's four-stage long-term framework. The investing-horizon anchor.
 WeinsteinStage = Literal[
@@ -219,9 +235,17 @@ def compute(history: pd.DataFrame, symbol: Optional[str] = None) -> Accumulation
     # indicators.py did the same in a second function. Two implementations →
     # two card/detail-page numbers that disagreed for the same ticker. Now
     # both sites route through indicators.obv() — one source of truth.
-    from .indicators import obv as _obv_series, obv_slope_pct as _obv_slope_pct
+    from .indicators import (
+        obv as _obv_series,
+        obv_norm_slope_pct as _obv_norm_slope_pct,
+        obv_slope_pct as _obv_slope_pct,
+    )
     obv = _obv_series(closes, vols)
-    obv_slope = _obv_slope_pct(obv, 30)
+    # Zero-crossing-safe 30d OBV slope (legacy ratio flipped sign across zero
+    # on turnarounds, falsely classifying rising accumulation as distribution).
+    obv_slope = _obv_norm_slope_pct(obv, 30)
+    if obv_slope is None:
+        obv_slope = _obv_slope_pct(obv, 30)
 
     if obv_slope is not None:
         if obv_slope >= 5:
@@ -243,14 +267,17 @@ def compute(history: pd.DataFrame, symbol: Optional[str] = None) -> Accumulation
                 "OBV flat — no cumulative directional flow.",
             ))
 
-    # ---------- 4. Chaikin A/D Line slope ----------
+    # ---------- 4. Chaikin A/D Line slope (zero-crossing-safe) ----------
+    # A/D line is a signed cumulative sum just like OBV; dividing by
+    # abs(ad_line[-31]) exploded or flipped sign whenever bar -31 sat near zero.
+    # Normalized regression slope preserves the true 30d direction cleanly.
     ad_slope = None
     try:
         clv = ((closes - lows) - (highs - closes)) / (highs - lows).replace(0, np.nan)
         clv = clv.fillna(0)
         ad_line = (clv * vols).cumsum()
-        if len(ad_line) >= 31 and ad_line.iloc[-31] != 0:
-            ad_slope = (ad_line.iloc[-1] / abs(ad_line.iloc[-31]) - np.sign(ad_line.iloc[-31])) * 100
+        if len(ad_line) >= 31:
+            ad_slope = _obv_norm_slope_pct(ad_line, 30)
     except Exception:
         ad_slope = None
 
@@ -560,6 +587,11 @@ def compute(history: pd.DataFrame, symbol: Optional[str] = None) -> Accumulation
         obv_slope_180d_pct = (obv.iloc[-1] / obv.iloc[-181] - 1) * 100
     obv_norm_slope_90d_pct = _obv_norm_slope_pct(obv, 90)
     obv_norm_slope_180d_pct = _obv_norm_slope_pct(obv, 180)
+    # Zero-crossing-safe effective slopes for every downstream decision / score
+    # (legacy ratio flipped sign across zero on Stage-1->2 turnarounds, falsely
+    # stamping rising accumulation as "institutions distributing").
+    obv_90d_eff = obv_norm_slope_90d_pct if obv_norm_slope_90d_pct is not None else obv_slope_90d_pct
+    obv_180d_eff = obv_norm_slope_180d_pct if obv_norm_slope_180d_pct is not None else obv_slope_180d_pct
 
     # CMF 60-day
     cmf_60d: Optional[float] = None
@@ -624,16 +656,16 @@ def compute(history: pd.DataFrame, symbol: Optional[str] = None) -> Accumulation
             weinstein_note,
         ))
 
-    if obv_slope_90d_pct is not None and obv_slope_90d_pct >= 5:
+    if obv_90d_eff is not None and obv_90d_eff >= 5:
         signals.append(StrategySignal(
-            "OBV (90d) — long-term", "bullish", obv_slope_90d_pct,
-            f"{obv_slope_90d_pct:+.0f}% / 90d",
+            "OBV (90d) — long-term", "bullish", obv_90d_eff,
+            f"{obv_90d_eff:+.0f}% / 90d",
             "Cumulative buying pressure has been rising for 3+ months — sustained institutional flow.",
         ))
-    elif obv_slope_90d_pct is not None and obv_slope_90d_pct <= -5:
+    elif obv_90d_eff is not None and obv_90d_eff <= -5:
         signals.append(StrategySignal(
-            "OBV (90d) — long-term", "bearish", obv_slope_90d_pct,
-            f"{obv_slope_90d_pct:+.0f}% / 90d",
+            "OBV (90d) — long-term", "bearish", obv_90d_eff,
+            f"{obv_90d_eff:+.0f}% / 90d",
             "Cumulative selling pressure has dominated for 3+ months — institutions have been leaving.",
         ))
 
@@ -711,10 +743,10 @@ def compute(history: pd.DataFrame, symbol: Optional[str] = None) -> Accumulation
     base = sum(sub) / len(sub) if sub else 0.0  # medium-term composite
 
     long_score_parts: list[float] = []
-    if obv_slope_90d_pct is not None:
-        long_score_parts.append(max(-1.0, min(1.0, obv_slope_90d_pct / 30.0)))
-    if obv_slope_180d_pct is not None:
-        long_score_parts.append(max(-1.0, min(1.0, obv_slope_180d_pct / 50.0)))
+    if obv_90d_eff is not None:
+        long_score_parts.append(max(-1.0, min(1.0, obv_90d_eff / 30.0)))
+    if obv_180d_eff is not None:
+        long_score_parts.append(max(-1.0, min(1.0, obv_180d_eff / 50.0)))
     if cmf_60d is not None:
         long_score_parts.append(max(-1.0, min(1.0, cmf_60d * 5.0)))
     if up_down_90d is not None:
@@ -758,6 +790,9 @@ def compute(history: pd.DataFrame, symbol: Optional[str] = None) -> Accumulation
     # ---------- Entry timing classification ----------
     # Horizon-aware: a 6-month investor wants the spot BEFORE the multi-month
     # advance unfolds. The Weinstein stage is the primary anchor.
+    close_vs_ma50_pct = (
+        ((last / ma_50d - 1.0) * 100.0) if (ma_50d and ma_50d > 0) else None
+    )
     timing, timing_note, timing_bonus = _classify_entry_timing(
         raw_score=raw_score,
         wyckoff_phase=phase,
@@ -766,7 +801,7 @@ def compute(history: pd.DataFrame, symbol: Optional[str] = None) -> Accumulation
         price_change_180d=price_change_180d_pct,
         price_tightness=price_tightness_pct,
         obv_slope=obv_slope,
-        obv_slope_90d=obv_slope_90d_pct,
+        obv_slope_90d=obv_90d_eff,
         cmf=cmf,
         cmf_60d=cmf_60d,
         vol_trend=vol_trend_pct,
@@ -775,6 +810,7 @@ def compute(history: pd.DataFrame, symbol: Optional[str] = None) -> Accumulation
         vdu=vdu,
         base_length=base_length_days,
         minervini=minervini_template,
+        close_vs_ma50_pct=close_vs_ma50_pct,
     )
 
     accum_score = max(-1.0, min(1.0, raw_score + timing_bonus))
@@ -902,6 +938,7 @@ def _classify_entry_timing(
     vdu: bool,
     base_length: int,
     minervini: bool,
+    close_vs_ma50_pct: Optional[float] = None,
 ) -> tuple[EntryTiming, str, float]:
     """Horizon-aware entry timing for a 6-month investor.
 
@@ -995,6 +1032,31 @@ def _classify_entry_timing(
         return (
             "mid",
             "Mid-stage: breakout started but not yet extended. Long-term volume confirms.",
+            +0.05,
+        )
+
+    # ---- MID: healthy Stage-2 continuation reset (2026-12-11) ----
+    # Multi-leg leaders with pc180 > 35% are NOT automatically "late" when they
+    # pause/reset near the 50d MA with positive normalized 90d OBV and clean
+    # short-term flow (Stage-3 tops and negative-OBV distribution-into-strength
+    # have already been excluded above).
+    if (
+        _stage2_continuation_enabled()
+        and weinstein_stage == "stage_2_advance"
+        and obv_slope_90d is not None
+        and obv_slope_90d >= STAGE2_CONT_OBV_90D_MIN
+        and pc30 <= STAGE2_CONT_MAX_30D_PCT
+        and (close_vs_ma50_pct is None or close_vs_ma50_pct <= STAGE2_CONT_MAX_EXT_MA50_PCT)
+        and (
+            vdu
+            or pocket_pivots >= 1
+            or (price_tightness is not None and price_tightness <= 18.0)
+            or (cmf is not None and cmf >= 0.0)
+        )
+    ):
+        return (
+            "mid",
+            "Stage-2 continuation base: multi-month leader resetting near its 50d MA with rising 90d institutional OBV.",
             +0.05,
         )
 
