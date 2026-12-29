@@ -67,6 +67,7 @@ from .indicators import (
     ewm_signed_pressure,
     obv,
     obv_norm_slope_pct,
+    prior_value_percentile_arrays,
     range_pct_window,
     rolling_high,
     rolling_low,
@@ -80,6 +81,10 @@ from .indicators import (
 from .pipeline import PipelineResult
 from .smart_money import AD_SLOPE_DISTRIBUTION_MAX, CMF_DISTRIBUTION_MAX
 from .stages.lt_flow import MA150_SLOPE_MIN
+from .strict_shield import (
+    intraday_guard_enabled,
+    unusual_vol_enabled,
+)
 
 log = logging.getLogger("accumulation_watchlist")
 IST = ZoneInfo("Asia/Kolkata")
@@ -130,6 +135,12 @@ PROMO_MAX_BASE60_DEPTH_PCT: float = 28.0  # tunable — contained 3-month base d
 PROMO_HL_60D_TOL: float = 0.995           # tunable — 20d low >= 60d low * 0.995 (higher lows)
 PROMO_MIN_MA50_SLOPE_PCT: float = 0.0     # tunable — MA50 > MA150 & strictly rising (20d slope > 0)
 AVWAP_LOOKBACK_BARS: int = 90             # tunable — base-low anchored VWAP window (PRINCIPLES §2.3)
+
+# Opt-in Strict Shield Rule 3 constants (STOCKYA_STRICT_DIST_SHIELD=1 or
+# STOCKYA_SHIELD_UNUSUAL_VOL=1; default OFF — zero impact on frozen baseline).
+VOL_PCTILE_LOOKBACK_BARS: int = 120            # strictly prior 6m self-excluding volume window
+SHIELD_PROMO_MIN_VOL_RATIO_50: float = 1.50    # unusual-volume participation floor
+SHIELD_PROMO_MIN_VOL_PCTILE_120: float = 80.0  # top-20% of stock's own prior 120d daily volume
 
 # Persistent Active BUY lifecycle (3-month to 1-year positional momentum horizon)
 ACTIVE_BUY_SAFE_BAND_PCT: float = 5.0     # tunable — <= +5% vs trigger upper bound of SAFE_ENTRY
@@ -374,21 +385,16 @@ def _compute_rs_60d(df: pd.DataFrame, index_close: Optional[pd.Series]) -> Optio
 def _causal_dv_ok(sub_df: pd.DataFrame) -> bool:
     """Evaluate the live [DV] distribution veto directly from causal OHLCV.
 
-    Reuses `backend/stages/distribution_veto.py` rules so missed-session replay
-    produces the exact same [DV] pass/block decision as a live scan.
+    Reuses `backend/stages/distribution_veto.py:evaluate_distribution_veto` so
+    live runs, missed-session replay, and walk-forward benchmarks produce the
+    exact same [DV] pass/block decision (including opt-in Rule 2 dump memory).
     """
     try:
         from .stages import distribution_veto as _dv
         if _dv._load_mode() != "block":
             return True
-        if _dv._weak_close_spike(sub_df):
-            return False
-        if _dv._gap_up_weak_close(sub_df):
-            return False
-        is_cluster, _ = _dv._dist_day_cluster(sub_df)
-        if is_cluster:
-            return False
-        return True
+        reasons, _ = _dv.evaluate_distribution_veto(sub_df)
+        return len(reasons) == 0
     except Exception:
         return True
 
@@ -550,9 +556,14 @@ def compute_bar_snapshot(
         above_avwap = (avwap_90 is None) or (cl >= avwap_90)
         rs_60d = _compute_rs_60d(sub_df, index_close) if index_close is not None else None
         rs_120d = _compute_rs_nd(sub_df, index_close, 120) if index_close is not None else None
+        vol_pctile120 = prior_value_percentile_arrays(
+            v, window=VOL_PCTILE_LOOKBACK_BARS, min_periods=30
+        )
 
-        # Read-only peer-reviewed EOD Volume Regime diagnostics (NEVER gates trades)
-        if volume_regime_enabled() and o is not None:
+        # Peer-reviewed EOD Volume Regime diagnostics: read-only by default
+        # (STOCKYA_VOLUME_REGIME=1); also computed when opt-in Shield Rule 1
+        # (STOCKYA_STRICT_DIST_SHIELD=1 / STOCKYA_SHIELD_INTRADAY=1) is active.
+        if (volume_regime_enabled() or intraday_guard_enabled()) and o is not None:
             vr = volume_regime_arrays(o, c, v)
         else:
             vr = {
@@ -563,6 +574,7 @@ def compute_bar_snapshot(
             }
 
         return {
+            "open": float(o[-1]) if o is not None and math.isfinite(float(o[-1])) else None,
             "close": cl,
             "prev_close": prev_cl,
             "hi20": hi20,
@@ -587,6 +599,7 @@ def compute_bar_snapshot(
             "vs_ma150": vs_ma150,
             "off_hi20": off_hi20,
             "vol_ratio_50": vol_ratio_50,
+            "vol_pctile120": vol_pctile120,
             "vol_5_50": vol_5_50,
             "ut_ratio": ut_val,
             "obv20": obv20,
@@ -631,6 +644,10 @@ def qualifies_for_watchlist(snap: dict) -> bool:
     if not (snap.get("hr_ok") and snap.get("mf_clean") and atr is not None and atr <= QUAL_MAX_ATR_PCT):
         return False
     if snap.get("delivery_weak"):
+        return False
+    # Opt-in Strict Shield Rule 1: refuse bases whose 20d Open->Close tape is
+    # actively distributing (gap-up fades / high-turnover selling).
+    if intraday_guard_enabled() and snap.get("vol_regime") == "distributing":
         return False
     vs150 = snap.get("vs_ma150", 999.0)
     if not (QUAL_MIN_VS_MA150_PCT <= vs150 <= QUAL_MAX_VS_MA150_PCT):
@@ -756,14 +773,34 @@ def check_promotion_trigger(entry: dict, snap: dict) -> Optional[str]:
         if avwap is not None and avwap_sl is not None and avwap_sl < 0.0:
             return None
 
+    # Opt-in Strict Shield Rule 1: block intraday distribution regime & red gap-up fade triggers
+    if intraday_guard_enabled():
+        if snap.get("vol_regime") == "distributing":
+            return None
+        op = snap.get("open")
+        if op is not None and cl < float(op):
+            return None
+
     # Ignition candle quality (up-day, upper 40% close, healthy non-climax volume)
     vol_r = snap.get("vol_ratio_50", 0.0)
+    min_vol_r = (
+        SHIELD_PROMO_MIN_VOL_RATIO_50
+        if unusual_vol_enabled()
+        else PROMO_MIN_VOL_RATIO_50
+    )
     if not (
         cl > snap.get("prev_close", cl)
         and snap.get("ut_ratio", 0.0) >= PROMO_MIN_CLOSE_LOC
-        and PROMO_MIN_VOL_RATIO_50 <= vol_r <= PROMO_MAX_VOL_RATIO_50
+        and min_vol_r <= vol_r <= PROMO_MAX_VOL_RATIO_50
     ):
         return None
+
+    # Opt-in Strict Shield Rule 3: require genuinely unusual self-normalized volume
+    # (top-20% of strictly prior 120d daily volume; scale-invariant across cap sizes)
+    if unusual_vol_enabled():
+        vp120 = snap.get("vol_pctile120")
+        if vp120 is not None and float(vp120) < SHIELD_PROMO_MIN_VOL_PCTILE_120:
+            return None
 
     if snap.get("br_pass"):
         return "breakout"
@@ -947,6 +984,7 @@ def build_technical_metrics(snap: dict) -> dict:
         "lo20": _rd(snap.get("lo20"), 2),
         "off_hi20_pct": _rd(snap.get("off_hi20"), 1),
         "vol_ratio_50": _rd(snap.get("vol_ratio_50"), 2),
+        "vol_pctile_120": _rd(snap.get("vol_pctile120"), 0),
         "vol_5_50": _rd(snap.get("vol_5_50"), 2),
         "ut_ratio": _rd(snap.get("ut_ratio"), 2),
         "obv_20d": _rd(snap.get("obv20"), 1),
@@ -961,10 +999,10 @@ def build_technical_metrics(snap: dict) -> dict:
         "rs_120d": _rd(snap.get("rs_120d"), 1),
         "delivery_pct": _rd(snap.get("delivery_pct"), 1),
         "delivery_trend": snap.get("delivery_trend"),
-        "vol_regime": snap.get("vol_regime"),
-        "intraday_buy_pct": _rd(snap.get("intraday_buy_pct"), 1),
-        "llorente_c2": _rd(snap.get("llorente_c2"), 3),
-        "dturn_ratio": _rd(snap.get("dturn_ratio"), 2),
+        "vol_regime": snap.get("vol_regime") if volume_regime_enabled() else None,
+        "intraday_buy_pct": _rd(snap.get("intraday_buy_pct"), 1) if volume_regime_enabled() else None,
+        "llorente_c2": _rd(snap.get("llorente_c2"), 3) if volume_regime_enabled() else None,
+        "dturn_ratio": _rd(snap.get("dturn_ratio"), 2) if volume_regime_enabled() else None,
         "flags": {
             "hr": bool(snap.get("hr_ok")),
             "dv": bool(snap.get("dv_ok")),

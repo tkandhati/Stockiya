@@ -29,13 +29,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import statistics as st
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 import pandas as pd
@@ -184,6 +186,7 @@ def generate_daily_signals(
     ).fillna(False).to_numpy()
 
     dates = df.index
+    pre = WL._precompute_causal_arrays(df)
     signals: list[dict] = []
     watched: Optional[dict] = None
     cooldown = 0
@@ -198,7 +201,7 @@ def generate_daily_signals(
         if watched is None and not loose_qual[i]:
             continue
 
-        snap = WL.compute_bar_snapshot(df.iloc[: i + 1])
+        snap = WL.compute_bar_snapshot(df, _precomputed=pre, _end_idx=i)
         if snap is None:
             continue
 
@@ -584,6 +587,11 @@ def main() -> int:
     ap.add_argument("--split-date", default="2026-01-01", help="Out-of-time split date (YYYY-MM-DD)")
     ap.add_argument("--cost-bps", type=float, default=30.0, help="Round-trip NSE cost in bps (default 30)")
     ap.add_argument("--top350-only", action="store_true", help="Restrict to config/universe_custom.txt Top-350")
+    ap.add_argument(
+        "--ablate-shield",
+        action="store_true",
+        help="Run Rules 1-3 Strict Shield ablation (Baseline vs R1 / R2 / R3 / R1+R2 / Full) with [-top1] & blocked-trade audit",
+    )
     ap.add_argument("--save-json", default="", help="Optional path to save structured JSON report")
     args = ap.parse_args()
 
@@ -602,6 +610,20 @@ def main() -> int:
         f"Loaded {len(stocks)} unique real NSE stocks | window {args.start} -> {args.end} "
         f"| next-session OPEN fills | cost={args.cost_bps:.0f} bps RT | buckets={bucket_counts}"
     )
+
+    if args.ablate_shield:
+        report = run_shield_ablation(
+            stocks=stocks,
+            start_iso=args.start,
+            end_iso=args.end,
+            split_date=args.split_date,
+            cost_bps=args.cost_bps,
+        )
+        if args.save_json:
+            Path(args.save_json).write_text(json.dumps(report, indent=2), encoding="utf-8")
+            print(f"\nSaved shield ablation JSON -> {args.save_json}")
+        print(f"\nCompleted in {time.time() - t0:.1f}s")
+        return 0
 
     # Precompute signals per engine across the exact same universe & date range
     daily_fixed: list[Trade] = []
@@ -742,6 +764,203 @@ def main() -> int:
 
     print(f"\nCompleted in {time.time() - t0:.1f}s")
     return 0
+
+
+# --------------------------------------------------------------------------- #
+# Opt-in Strict Shield Ablation Mode (--ablate-shield)
+# --------------------------------------------------------------------------- #
+
+_SHIELD_ENV_KEYS = (
+    "STOCKYA_STRICT_DIST_SHIELD",
+    "STOCKYA_SHIELD_INTRADAY",
+    "STOCKYA_SHIELD_DUMP_MEMORY",
+    "STOCKYA_SHIELD_UNUSUAL_VOL",
+)
+
+
+@contextlib.contextmanager
+def _scoped_shield_env(r1: bool, r2: bool, r3: bool) -> Iterator[None]:
+    saved = {k: os.environ.get(k) for k in _SHIELD_ENV_KEYS}
+    try:
+        os.environ["STOCKYA_STRICT_DIST_SHIELD"] = "0"
+        os.environ["STOCKYA_SHIELD_INTRADAY"] = "1" if r1 else "0"
+        os.environ["STOCKYA_SHIELD_DUMP_MEMORY"] = "1" if r2 else "0"
+        os.environ["STOCKYA_SHIELD_UNUSUAL_VOL"] = "1" if r3 else "0"
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _excl_top1(trades: list[Trade]) -> list[Trade]:
+    if len(trades) <= 1:
+        return list(trades)
+    best_idx = max(range(len(trades)), key=lambda i: trades[i].net_ret_pct)
+    return [t for i, t in enumerate(trades) if i != best_idx]
+
+
+def _blocked_trade_audit(label: str, base_trades: list[Trade], var_trades: list[Trade]) -> dict:
+    """Compare a shield variant against Baseline OFF: which baseline entries were
+    kept vs blocked, and how many blocked entries were losers vs winners."""
+    var_keys = {(t.symbol, t.signal_date) for t in var_trades}
+    kept = [t for t in base_trades if (t.symbol, t.signal_date) in var_keys]
+    blocked = [t for t in base_trades if (t.symbol, t.signal_date) not in var_keys]
+    added = [t for t in var_trades if (t.symbol, t.signal_date) not in {(b.symbol, b.signal_date) for b in base_trades}]
+
+    b_losers = [t for t in blocked if t.net_ret_pct < 0.0]
+    b_crashes = [t for t in blocked if t.net_ret_pct <= -15.0]
+    b_winners = [t for t in blocked if t.net_ret_pct > 0.0]
+    return {
+        "label": label,
+        "base_n": len(base_trades),
+        "var_n": len(var_trades),
+        "kept_n": len(kept),
+        "blocked_n": len(blocked),
+        "added_n": len(added),
+        "blocked_losers": len(b_losers),
+        "blocked_crashes": len(b_crashes),
+        "blocked_winners": len(b_winners),
+        "blocked_mean": round(st.mean(t.net_ret_pct for t in blocked), 1) if blocked else 0.0,
+        "kept_mean": round(st.mean(t.net_ret_pct for t in kept), 1) if kept else 0.0,
+    }
+
+
+def _print_blocked_audit(title: str, rows: list[dict]) -> None:
+    print(f"\n=== {title} ===")
+    hdr = (
+        f"{'Variant':<26} {'BaseN':>5} {'VarN':>5} {'Blkd':>5} "
+        f"{'BlkLoss':>7} {'Blk<=-15':>8} {'BlkWin':>7} {'BlkMean%':>9} {'KeptMean%':>10}"
+    )
+    print(hdr)
+    print("-" * len(hdr))
+    for r in rows:
+        print(
+            f"{r['label']:<26} {r['base_n']:>5} {r['var_n']:>5} {r['blocked_n']:>5} "
+            f"{r['blocked_losers']:>7} {r['blocked_crashes']:>8} {r['blocked_winners']:>7} "
+            f"{r['blocked_mean']:>+8.1f}% {r['kept_mean']:>+9.1f}%"
+        )
+
+
+def run_shield_ablation(
+    *,
+    stocks: dict[str, tuple[pd.DataFrame, str]],
+    start_iso: str,
+    end_iso: str,
+    split_date: str,
+    cost_bps: float,
+) -> dict:
+    """Apples-to-apples ablation of Strict Shield Rules 1, 2, 3 individually & combined."""
+    daily_variants = [
+        ("Daily Base (OFF)", False, False, False),
+        ("Daily + R1 Intraday", True, False, False),
+        ("Daily + R2 DumpMem", False, True, False),
+        ("Daily + R3 UnusualVol", False, False, True),
+        ("Daily + R1+R2 AntiDist", True, True, False),
+        ("Daily + Full Shield", True, True, True),
+    ]
+    weekly_variants = [
+        ("Weekly Base (OFF)", False, False, False),
+        ("Weekly + R1 Intraday", True, False, False),
+        ("Weekly + R2 DistWks<=1", False, True, False),
+        ("Weekly + Full Shield", True, True, False),
+    ]
+
+    # Precompute weekly feature frames once per symbol (reused for both Weekly entries & E3 exits)
+    wf_cache: dict[str, Optional[pd.DataFrame]] = {}
+    for sym, (df, _) in sorted(stocks.items()):
+        w, _ = WA.to_completed_weeks(df, end_iso)
+        wf_cache[sym] = WA.compute_weekly_features(w) if (w is not None and len(w) >= 35) else None
+
+    daily_6m: dict[str, list[Trade]] = {}
+    daily_e3: dict[str, list[Trade]] = {}
+    for label, r1, r2, r3 in daily_variants:
+        t_6m: list[Trade] = []
+        t_e3: list[Trade] = []
+        with _scoped_shield_env(r1, r2, r3):
+            for sym, (df, bucket) in sorted(stocks.items()):
+                sigs = generate_daily_signals(df, start_iso, end_iso)
+                wf = wf_cache[sym]
+                t_6m.extend(execute_trades(
+                    symbol=sym, bucket=bucket, engine=label, exit_mode="fixed_18w",
+                    df=df, wf=wf, signals=sigs, cost_bps=cost_bps, fixed_weeks=26,
+                ))
+                t_e3.extend(execute_trades(
+                    symbol=sym, bucket=bucket, engine=label, exit_mode="e2_trail_26w",
+                    df=df, wf=wf, signals=sigs, cost_bps=cost_bps, max_e2_weeks=52,
+                ))
+        daily_6m[label] = t_6m
+        daily_e3[label] = t_e3
+
+    weekly_6m: dict[str, list[Trade]] = {}
+    weekly_e3: dict[str, list[Trade]] = {}
+    for label, r1, r2, r3 in weekly_variants:
+        t_6m = []
+        t_e3 = []
+        with _scoped_shield_env(r1, r2, r3):
+            for sym, (df, bucket) in sorted(stocks.items()):
+                wf = wf_cache[sym]
+                if wf is None:
+                    continue
+                _, sigs = generate_weekly_signals(df, start_iso, end_iso, use_pocket_pivot=True)
+                t_6m.extend(execute_trades(
+                    symbol=sym, bucket=bucket, engine=label, exit_mode="fixed_18w",
+                    df=df, wf=wf, signals=sigs, cost_bps=cost_bps, fixed_weeks=26,
+                ))
+                t_e3.extend(execute_trades(
+                    symbol=sym, bucket=bucket, engine=label, exit_mode="e2_trail_26w",
+                    df=df, wf=wf, signals=sigs, cost_bps=cost_bps, max_e2_weeks=52,
+                ))
+        weekly_6m[label] = t_6m
+        weekly_e3[label] = t_e3
+
+    d6_rows = [summarize(lbl, daily_6m[lbl], stocks, cost_bps) for lbl, *_ in daily_variants]
+    d6_notop1 = [summarize(f"{lbl} [-top1]", _excl_top1(daily_6m[lbl]), stocks, cost_bps) for lbl, *_ in daily_variants]
+    de3_rows = [summarize(lbl, daily_e3[lbl], stocks, cost_bps) for lbl, *_ in daily_variants]
+    w6_rows = [summarize(lbl, weekly_6m[lbl], stocks, cost_bps) for lbl, *_ in weekly_variants]
+    we3_rows = [summarize(lbl, weekly_e3[lbl], stocks, cost_bps) for lbl, *_ in weekly_variants]
+
+    _print_table("SHIELD ABLATION — DAILY STRONG-BASE v2 (Fixed 26w ~6m Hold)", d6_rows)
+    _print_table("SHIELD ABLATION — DAILY 6m ANTI-OUTLIER (Excl. Top-1 Trade)", d6_notop1)
+    _print_table("SHIELD ABLATION — DAILY STRONG-BASE v2 (Stage-4 E3 Trail 52w)", de3_rows)
+    _print_table("SHIELD ABLATION — WEEKLY W-A + PP (Fixed 26w ~6m Hold)", w6_rows)
+    _print_table("SHIELD ABLATION — WEEKLY W-A + PP (Stage-4 E3 Trail 52w)", we3_rows)
+
+    # Out-of-time split (Pre-split vs Post-split OOS)
+    d_pre = [summarize(f"{lbl} (<{split_date})", [t for t in daily_6m[lbl] if t.signal_date < split_date], stocks, cost_bps) for lbl, *_ in daily_variants]
+    d_post = [summarize(f"{lbl} (>={split_date})", [t for t in daily_6m[lbl] if t.signal_date >= split_date], stocks, cost_bps) for lbl, *_ in daily_variants]
+    w_post = [summarize(f"{lbl} (>={split_date})", [t for t in weekly_6m[lbl] if t.signal_date >= split_date], stocks, cost_bps) for lbl, *_ in weekly_variants]
+    _print_table(f"OUT-OF-TIME PRE-SPLIT (< {split_date}) — DAILY 6m", d_pre)
+    _print_table(f"OUT-OF-TIME POST-SPLIT (>= {split_date}) — DAILY 6m", d_post)
+    _print_table(f"OUT-OF-TIME POST-SPLIT (>= {split_date}) — WEEKLY 6m", w_post)
+
+    # Blocked-trade audit (did it prevent enough bad entries to justify blocked good ones?)
+    d_base_6m = daily_6m[daily_variants[0][0]]
+    w_base_6m = weekly_6m[weekly_variants[0][0]]
+    d_audit = [_blocked_trade_audit(lbl, d_base_6m, daily_6m[lbl]) for lbl, *_ in daily_variants[1:]]
+    w_audit = [_blocked_trade_audit(lbl, w_base_6m, weekly_6m[lbl]) for lbl, *_ in weekly_variants[1:]]
+    _print_blocked_audit("BLOCKED-TRADE AUDIT — DAILY 6m (vs Baseline OFF)", d_audit)
+    _print_blocked_audit("BLOCKED-TRADE AUDIT — WEEKLY 6m (vs Baseline OFF)", w_audit)
+
+    return {
+        "stocks": len(stocks),
+        "start": start_iso,
+        "end": end_iso,
+        "split_date": split_date,
+        "cost_bps": cost_bps,
+        "daily_6m": d6_rows,
+        "daily_6m_excl_top1": d6_notop1,
+        "daily_e3_52w": de3_rows,
+        "weekly_6m": w6_rows,
+        "weekly_e3_52w": we3_rows,
+        "daily_pre_split": d_pre,
+        "daily_post_split": d_post,
+        "weekly_post_split": w_post,
+        "blocked_audit_daily_6m": d_audit,
+        "blocked_audit_weekly_6m": w_audit,
+    }
 
 
 if __name__ == "__main__":

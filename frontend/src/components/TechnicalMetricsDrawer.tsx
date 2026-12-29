@@ -125,8 +125,15 @@ export function TechnicalMetricsDrawer({
             Volume &amp; Cost Basis
           </div>
           <dl className="grid grid-cols-2 gap-x-2 gap-y-1 font-mono">
-            <dt className="text-slate-500">Vol / ADV50</dt>
-            <dd className="text-right text-slate-800">{fmtX(metrics.vol_ratio_50)}</dd>
+            <dt className="text-slate-500">Vol / ADV50 (120d)</dt>
+            <dd className="text-right text-slate-800">
+              {fmtX(metrics.vol_ratio_50)}
+              {metrics.vol_pctile_120 != null && (
+                <span className={`ml-1 ${tone(metrics.vol_pctile_120, 80)}`}>
+                  (P{metrics.vol_pctile_120.toFixed(0)})
+                </span>
+              )}
+            </dd>
             <dt className="text-slate-500">5d:50d Dry-Up</dt>
             <dd className="text-right text-slate-800">{fmtX(metrics.vol_5_50)}</dd>
             <dt className="text-slate-500">Close Loc (UT)</dt>

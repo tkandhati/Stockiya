@@ -42,7 +42,9 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from .indicators import intraday_buy_vol_share_arrays
 from .pipeline import PipelineResult
+from .strict_shield import dump_memory_enabled, intraday_guard_enabled
 
 log = logging.getLogger("weekly_accumulation")
 IST = ZoneInfo("Asia/Kolkata")
@@ -77,6 +79,11 @@ MIN_VOL_RATIO_MED10: float = 1.25          # >= 1.25x strictly prior 10w median 
 MAX_VOL_RATIO_MED10: float = 4.50          # anti-climax exhaustion cap
 MIN_WEEKLY_CLOSE_LOC: float = 0.60         # closes in upper 40% of weekly range
 WATCH_MAX_BELOW_CEIL_PCT: float = -10.0    # weekly watchlist: within 10% below 13w ceiling
+
+# Opt-in Strict Shield Rules 1 & 2 constants (STOCKYA_STRICT_DIST_SHIELD=1;
+# default OFF — zero impact on frozen 2026-12-25 baseline).
+SHIELD_MIN_WEEKLY_BUY_SHARE_10W: float = 45.0  # Rule 1: 10w Mon->Fri buy volume share > 45%
+SHIELD_MAX_ENTRY_DIST_WEEKS_6W: int = 1        # Rule 2: <= 1 heavy red dist week in trailing 6w
 
 # Persistent Weekly Active BUY lifecycle (3-month to 1-year positional horizon)
 WEEKLY_SAFE_BAND_PCT: float = 5.0          # <= +5% vs trigger upper bound of safe_entry
@@ -508,6 +515,19 @@ def compute_weekly_features(
         & (out["vol_ratio_med10"] >= DIST_WEEK_MIN_VOL_RATIO)
     )
     out["dist_weeks_6w"] = out["dist_week"].rolling(6).sum()
+
+    # Strictly causal 10-week Mon->Fri (Open->Close) buy volume share (for opt-in Rule 1)
+    o_w = w["Open"].to_numpy(dtype=float)
+    c_w = c.to_numpy(dtype=float)
+    v_w = v.to_numpy(dtype=float)
+    w_buy_10 = np.full(len(w), np.nan, dtype=float)
+    for i in range(9, len(w)):
+        sh = intraday_buy_vol_share_arrays(
+            o_w[i - 9 : i + 1], c_w[i - 9 : i + 1], v_w[i - 9 : i + 1], n=10
+        )
+        if sh is not None:
+            w_buy_10[i] = sh
+    out["w_buy_share_10w"] = w_buy_10
     return out
 
 
@@ -588,6 +608,22 @@ def check_weekly_buy(row: pd.Series, *, use_pocket_pivot: Optional[bool] = None)
     pp_on = pocket_pivot_enabled() if use_pocket_pivot is None else use_pocket_pivot
     if pp_on and not bool(row.get("weekly_pp")):
         return False
+
+    # Opt-in Strict Shield Rule 1: Friday Close >= Monday Open + 10w Mon->Fri buy share > 45%
+    if intraday_guard_enabled():
+        op = _num(row.get("Open"))
+        if op is not None and c < op:
+            return False
+        w_buy = _num(row.get("w_buy_share_10w"))
+        if w_buy is not None and w_buy <= SHIELD_MIN_WEEKLY_BUY_SHARE_10W:
+            return False
+
+    # Opt-in Strict Shield Rule 2: block breakouts with >= 2 heavy red dist weeks in prior 6w
+    if dump_memory_enabled():
+        d6 = _num(row.get("dist_weeks_6w"))
+        if d6 is not None and d6 > SHIELD_MAX_ENTRY_DIST_WEEKS_6W:
+            return False
+
     return True
 
 

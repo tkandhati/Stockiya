@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from ..indicators import (
@@ -50,6 +51,7 @@ from ..indicators import (
     volume_robust_zscore,
 )
 from ..pipeline import PipelineContext, StageResult
+from ..strict_shield import dump_memory_enabled
 
 stage_id = "DV"
 
@@ -60,6 +62,12 @@ GAP_UP_MIN_PCT: float = 0.02
 DIST_CLUSTER_MIN_DAYS: int = 3
 DIST_CLUSTER_LOOKBACK: int = 15
 _ADV_WINDOW_FOR_CLUSTER: int = 20
+
+# Opt-in Strict Shield Rule 2 constants (STOCKYA_STRICT_DIST_SHIELD=1 or
+# STOCKYA_SHIELD_DUMP_MEMORY=1; default OFF — zero impact on frozen baseline).
+RECENT_DUMP_LOOKBACK: int = 5
+CHURN_Z_THRESHOLD: float = 2.5
+CHURN_MAX_BODY_PCT: float = 0.005
 
 _CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "stage_weights.json"
 
@@ -139,6 +147,105 @@ def _dist_day_cluster(df: pd.DataFrame) -> tuple[bool, int]:
     return count >= DIST_CLUSTER_MIN_DAYS, count
 
 
+def _bar_robust_z(vol_arr: np.ndarray, idx: int, n: int = 50) -> float | None:
+    """Fast causal MAD-normalized robust volume z-score at bar `idx`."""
+    if idx + 1 < n:
+        return None
+    tail = vol_arr[idx + 1 - n : idx + 1]
+    if not np.all(np.isfinite(tail)):
+        tail = tail[np.isfinite(tail)]
+        if len(tail) < 5:
+            return None
+    med = float(np.median(tail))
+    mad = float(np.median(np.abs(tail - med)))
+    if mad <= 0.0:
+        return None
+    return 0.6745 * (float(tail[-1]) - med) / mad
+
+
+def _recent_weak_close_spike(df: pd.DataFrame, lookback: int = RECENT_DUMP_LOOKBACK) -> bool:
+    """Rule 2 (opt-in): acute institutional dump spike in the prior `lookback-1` sessions.
+
+    Prevents a massive high-volume bottom-third dump candle from yesterday (or
+    2-4 sessions ago) from being forgotten on a quiet bounce today. Strictly
+    causal — each bar's z-score uses only bars <= that bar.
+    """
+    n = len(df)
+    if n < 51 or lookback <= 1:
+        return False
+    o_arr = df["Open"].to_numpy(dtype=float)
+    h_arr = df["High"].to_numpy(dtype=float)
+    l_arr = df["Low"].to_numpy(dtype=float)
+    c_arr = df["Close"].to_numpy(dtype=float)
+    v_arr = df["Volume"].to_numpy(dtype=float)
+    start = max(50, n - lookback)
+    for k in range(start, n - 1):  # strictly prior sessions; today is checked by _weak_close_spike
+        z = _bar_robust_z(v_arr, k, n=50)
+        if z is None or z < Z_SPIKE_THRESHOLD:
+            continue
+        clv = close_location_value(o_arr[k], h_arr[k], l_arr[k], c_arr[k])
+        if clv is None or clv > BOTTOM_THIRD_MAX_CLV:
+            continue
+        # Require bearish tape confirmation (sold from open OR down vs prior close)
+        if c_arr[k] < o_arr[k] or (k >= 1 and c_arr[k] < c_arr[k - 1]):
+            return True
+    return False
+
+
+def _churning_stall_recent(df: pd.DataFrame, lookback: int = RECENT_DUMP_LOOKBACK) -> bool:
+    """Rule 2 (opt-in): VPA 'effort without result' churning/stall bar in trailing `lookback` bars.
+
+    Heavy abnormal volume (robust z >= 2.5) that fails to advance from the open
+    (intraday body <= +0.5%) and closes in the bottom half of its range (CLV <= 0)
+    signals institutional supply absorbing retail demand.
+    """
+    n = len(df)
+    if n < 50 or lookback < 1:
+        return False
+    o_arr = df["Open"].to_numpy(dtype=float)
+    h_arr = df["High"].to_numpy(dtype=float)
+    l_arr = df["Low"].to_numpy(dtype=float)
+    c_arr = df["Close"].to_numpy(dtype=float)
+    v_arr = df["Volume"].to_numpy(dtype=float)
+    start = max(49, n - lookback)
+    for k in range(start, n):
+        z = _bar_robust_z(v_arr, k, n=50)
+        if z is None or z < CHURN_Z_THRESHOLD:
+            continue
+        op = o_arr[k]
+        if op <= 0.0 or not np.isfinite(op):
+            continue
+        body_pct = (c_arr[k] - op) / op
+        if body_pct > CHURN_MAX_BODY_PCT:
+            continue
+        clv = close_location_value(op, h_arr[k], l_arr[k], c_arr[k])
+        if clv is not None and clv <= BOTTOM_HALF_MAX_CLV:
+            return True
+    return False
+
+
+def evaluate_distribution_veto(df: pd.DataFrame) -> tuple[list[str], int]:
+    """Evaluate all active [DV] distribution checks on causal `df`.
+
+    Shared by `run(ctx)` and `accumulation_watchlist._causal_dv_ok` so live
+    runs, missed-session replays, and walk-forward benchmarks stay byte-identical.
+    """
+    reasons: list[str] = []
+    if _weak_close_spike(df):
+        reasons.append("weak_close_spike")
+    if _gap_up_weak_close(df):
+        reasons.append("gap_up_weak_close")
+    is_cluster, dist_count = _dist_day_cluster(df)
+    if is_cluster:
+        reasons.append(f"dist_day_cluster:{dist_count}")
+    if dump_memory_enabled():
+        if _recent_weak_close_spike(df):
+            reasons.append("recent_weak_close_spike")
+        if _churning_stall_recent(df):
+            reasons.append("churning_stall")
+    return reasons, dist_count
+
+
 def run(ctx: PipelineContext) -> StageResult:
     if ctx.ohlcv is None or ctx.ohlcv.empty:
         # No tape = nothing to veto on. Do NOT fail the ticker for missing
@@ -151,15 +258,7 @@ def run(ctx: PipelineContext) -> StageResult:
         )
 
     df = ctx.ohlcv
-    reasons: list[str] = []
-
-    if _weak_close_spike(df):
-        reasons.append("weak_close_spike")
-    if _gap_up_weak_close(df):
-        reasons.append("gap_up_weak_close")
-    is_cluster, dist_count = _dist_day_cluster(df)
-    if is_cluster:
-        reasons.append(f"dist_day_cluster:{dist_count}")
+    reasons, dist_count = evaluate_distribution_veto(df)
 
     would_veto = len(reasons) > 0
     mode = _load_mode()

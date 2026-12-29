@@ -1321,6 +1321,31 @@ def dturn_ratio_arrays(
     return ratio if math.isfinite(ratio) else None
 
 
+def prior_value_percentile_arrays(
+    values: np.ndarray,
+    window: int = 120,
+    min_periods: int = 30,
+) -> Optional[float]:
+    """Empirical percentile [0, 100] of `values[-1]` against STRICTLY PRIOR
+    `values[-(window+1) : -1]` (zero self-inclusion bias).
+
+    Scale- and cap-invariant across Large / Mid / Small caps.
+    """
+    if values is None or len(values) < min_periods + 1:
+        return None
+    cur = float(values[-1])
+    if not math.isfinite(cur):
+        return None
+    start = max(0, len(values) - 1 - window)
+    ref = values[start:-1]
+    if not np.all(np.isfinite(ref)):
+        ref = ref[np.isfinite(ref)]
+    if len(ref) < min_periods:
+        return None
+    pct = float((ref <= cur).mean() * 100.0)
+    return pct if math.isfinite(pct) else None
+
+
 def volume_regime_arrays(
     open_: np.ndarray,
     close: np.ndarray,

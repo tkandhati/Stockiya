@@ -777,6 +777,7 @@ export interface TechnicalMetrics {
   lo20?: number | null
   off_hi20_pct?: number | null
   vol_ratio_50?: number | null
+  vol_pctile_120?: number | null
   vol_5_50?: number | null
   ut_ratio?: number | null
   obv_20d?: number | null
