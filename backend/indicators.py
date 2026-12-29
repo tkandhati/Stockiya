@@ -12,10 +12,13 @@ VWAP narrative engine is deliberately not carried forward.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Literal, Optional
 
 import numpy as np
 import pandas as pd
+
+VolumeRegime = Literal["accumulating", "stable", "distributing", "unknown"]
 
 VolumeEventDirection = Literal["bullish", "bearish", "neutral"]
 VolumeEventKind = Literal[
@@ -1176,4 +1179,216 @@ def volume_spike_event(
         ret_30d_pct=_round(ret30, 2),
         obv_20d_slope_pct=_round(obv20, 2),
         base_days=base,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# EOD Volume Regime — peer-reviewed, scale-invariant, read-only diagnostics
+# (2026-12-29). Grounded strictly in signals that survive daily OHLCV across
+# a Large / Mid / Small cap mix:
+#   1. Intraday (Open -> Close) Buy Volume Share (Barardehi et al. 2021, RAPS;
+#      Easley, Lopez de Prado & O'Hara 2016, JFE BVC-lite) — removes overnight
+#      gap-up fade distortion that close-to-close OBV misreads as buying.
+#   2. Per-stock Llorente C2 (Llorente, Michaely, Saar & Wang 2002, RFS) —
+#      dynamic volume-return persistence using detrended log volume (shares
+#      outstanding cancels algebraically): C2 > 0 continuation (informed flow),
+#      C2 < 0 reversal (hedging/liquidity noise).
+#   3. Detrended turnover ratio DTURN (Chen, Hong & Stein 2001, JFE) — 20d/120d
+#      volume ratio flagging abnormal turnover surges without float data.
+#
+# Pure, deterministic, strictly causal, zero external deps (stdlib math.erf).
+# Never gates or vetoes live BUY/DROP/EXIT rules unless proven OOS.
+# --------------------------------------------------------------------------- #
+
+_INV_SQRT2: float = 1.0 / math.sqrt(2.0)
+
+VOL_REGIME_BUY_MIN_PCT: float = 55.0
+VOL_REGIME_SELL_MAX_PCT: float = 45.0
+VOL_REGIME_C2_REVERSAL_MAX: float = -0.02
+VOL_REGIME_DTURN_SURGE: float = 1.50
+
+
+def intraday_buy_vol_share_arrays(
+    open_: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    n: int = 20,
+) -> Optional[float]:
+    """Volume-weighted intraday (Open->Close) buy share in [0, 100]% over last `n` bars.
+
+    Standardizes each bar's Open->Close return by the trailing RMS scale (so a
+    smooth one-sided accumulation streak never divides by zero) and weights
+    volume via the Gaussian CDF Phi(z). Scale- and float-invariant.
+    """
+    if open_ is None or close is None or volume is None:
+        return None
+    m = min(len(open_), len(close), len(volume))
+    if m < n or n < 5:
+        return None
+    o = open_[-n:]
+    c = close[-n:]
+    v = volume[-n:]
+    valid = (
+        np.isfinite(o)
+        & np.isfinite(c)
+        & np.isfinite(v)
+        & (o > 0.0)
+        & (c > 0.0)
+        & (v >= 0.0)
+    )
+    if int(valid.sum()) < max(5, n // 2):
+        return None
+    o = o[valid]
+    c = c[valid]
+    v = v[valid]
+    total_v = float(v.sum())
+    if total_v <= 0.0 or not math.isfinite(total_v):
+        return None
+    r_intra = (c - o) / o
+    rms = float(np.sqrt(np.mean(r_intra * r_intra)))
+    if not math.isfinite(rms) or rms <= 1e-12:
+        return 50.0
+    z = r_intra / rms
+    probs = np.fromiter(
+        (0.5 * (1.0 + math.erf(float(zi) * _INV_SQRT2)) for zi in z),
+        dtype=float,
+        count=len(z),
+    )
+    share = float(np.dot(v, probs) / total_v) * 100.0
+    return share if math.isfinite(share) else None
+
+
+def llorente_c2_arrays(
+    close: np.ndarray,
+    volume: np.ndarray,
+    n: int = 120,
+) -> Optional[float]:
+    """Stock-specific Llorente-Michaely-Saar-Wang (2002) volume-return C2 slope.
+
+    Estimates OLS over the trailing `n` transitions:
+        r_{t+1} = c0 + c1 * r_t + c2 * (r_t * v_det_t) + eps
+    where r_t = log(C_t / C_{t-1}) and v_det_t = log(V_t) - mean(log(V)).
+    Shares outstanding cancels out of v_det_t, so this works identically across
+    Small, Mid, and Large caps using OHLCV alone.
+    """
+    if close is None or volume is None:
+        return None
+    m = min(len(close), len(volume))
+    if m < n + 2 or n < 20:
+        return None
+    c = close[-(n + 2) :]
+    v = volume[-(n + 1) : -1]
+    if not (np.all(np.isfinite(c)) and np.all(np.isfinite(v))):
+        return None
+    if np.any(c <= 0.0) or np.any(v <= 0.0):
+        return None
+    r_t = np.log(c[1:-1] / c[:-2])
+    r_next = np.log(c[2:] / c[1:-1])
+    lv = np.log(v)
+    v_det = lv - float(np.mean(lv))
+    rv = r_t * v_det
+    if float(np.std(r_t)) <= 1e-10 or float(np.std(v_det)) <= 1e-10 or float(np.std(rv)) <= 1e-10:
+        return None
+    X = np.column_stack((np.ones(n, dtype=float), r_t, rv))
+    if int(np.linalg.matrix_rank(X)) < 3:
+        return None
+    try:
+        beta, _, _, _ = np.linalg.lstsq(X, r_next, rcond=None)
+    except np.linalg.LinAlgError:
+        return None
+    c2 = float(beta[2])
+    return c2 if math.isfinite(c2) else None
+
+
+def dturn_ratio_arrays(
+    volume: np.ndarray,
+    short: int = 20,
+    long: int = 120,
+) -> Optional[float]:
+    """Scale-invariant detrended turnover ratio: mean(vol[-short:]) / mean(vol[-long:])."""
+    if volume is None or len(volume) < long or short < 1 or long <= short:
+        return None
+    v_long = volume[-long:]
+    if not np.all(np.isfinite(v_long)):
+        v_long = v_long[np.isfinite(v_long)]
+        if len(v_long) < short:
+            return None
+    m_long = float(np.mean(v_long))
+    if m_long <= 0.0 or not math.isfinite(m_long):
+        return None
+    m_short = float(np.mean(v_long[-short:]))
+    ratio = m_short / m_long
+    return ratio if math.isfinite(ratio) else None
+
+
+def volume_regime_arrays(
+    open_: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    *,
+    buy_window: int = 20,
+    c2_window: int = 120,
+    dturn_short: int = 20,
+    dturn_long: int = 120,
+) -> dict[str, Optional[float] | VolumeRegime]:
+    """Classify EOD tape into {'accumulating', 'stable', 'distributing', 'unknown'}.
+
+    Pure array interface for hot-path reuse in `accumulation_watchlist.py`.
+    """
+    buy_pct = intraday_buy_vol_share_arrays(open_, close, volume, n=buy_window)
+    c2 = llorente_c2_arrays(close, volume, n=c2_window)
+    dturn = dturn_ratio_arrays(volume, short=dturn_short, long=dturn_long)
+
+    if buy_pct is None:
+        regime: VolumeRegime = "unknown"
+    elif buy_pct <= VOL_REGIME_SELL_MAX_PCT or (
+        dturn is not None and dturn >= VOL_REGIME_DTURN_SURGE and buy_pct < 50.0
+    ):
+        regime = "distributing"
+    elif buy_pct >= VOL_REGIME_BUY_MIN_PCT and (
+        c2 is None or c2 >= VOL_REGIME_C2_REVERSAL_MAX
+    ):
+        regime = "accumulating"
+    else:
+        regime = "stable"
+
+    return {
+        "vol_regime": regime,
+        "intraday_buy_pct": buy_pct,
+        "llorente_c2": c2,
+        "dturn_ratio": dturn,
+    }
+
+
+def classify_volume_regime(
+    df: pd.DataFrame,
+    *,
+    buy_window: int = 20,
+    c2_window: int = 120,
+    dturn_short: int = 20,
+    dturn_long: int = 120,
+) -> dict[str, Optional[float] | VolumeRegime]:
+    """DataFrame convenience wrapper over `volume_regime_arrays` (read-only)."""
+    if df is None or df.empty:
+        return {
+            "vol_regime": "unknown",
+            "intraday_buy_pct": None,
+            "llorente_c2": None,
+            "dturn_ratio": None,
+        }
+    if not {"Open", "Close", "Volume"}.issubset(df.columns):
+        return {
+            "vol_regime": "unknown",
+            "intraday_buy_pct": None,
+            "llorente_c2": None,
+            "dturn_ratio": None,
+        }
+    return volume_regime_arrays(
+        df["Open"].to_numpy(dtype=float),
+        df["Close"].to_numpy(dtype=float),
+        df["Volume"].to_numpy(dtype=float),
+        buy_window=buy_window,
+        c2_window=c2_window,
+        dturn_short=dturn_short,
+        dturn_long=dturn_long,
     )

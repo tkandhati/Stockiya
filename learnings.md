@@ -155,4 +155,22 @@ Categories follow `.agents/skills/weekly-learn/SKILL.md`:
 - **Base strength + patient exits are multiplicative on 3m–1y horizons:** Requiring a clean 3-month higher-low base (`depth <= 28%`) with `10d` watch and `MA50 > MA150` cut `-15%` 6-month failures by 72%, which in turn made holding through routine `10w MA` pullbacks safe under Stage-4 `E3` (`+107.7%` 4Y Port at `-13.1%` MaxDD).
 - **Freeze all thresholds:** Do not tune `PROMO_MAX_BASE60_DEPTH_PCT=28.0`, `MIN_WATCH_DAYS=10`, `MIN_WEEKS_ABOVE_MA30_IN_8W=6`, or `DEEP_BELOW_MA30_MULT=0.94` until live 2027 6m–1y outcomes mature across `data/accumulation_watchlist.json` and `data/weekly_accumulation.json`.
 
+---
+
+## 2026-12-29 — Peer-Reviewed Volume Microstructure Guardrails (Large / Mid / Small Mix — No Code or Threshold Changes)
+
+### Concrete (Design Guardrails — What NOT to Build on EOD Data)
+- **No universal high-volume rule across Large / Mid / Small caps (*Llorente, Michaely, Saar & Wang 2002, RFS*):** High volume frequently mean-reverts in liquid large-caps (rebalancing/hedging noise) while continuing in higher-asymmetry mid/small-caps (informed flow).
+  Why: Running one fixed volume/range constant across Nifty 50 and Smallcap 250 conflates opposite volume regimes. Keep per-stock self-normalized benchmarks (like `backend/weekly_accumulation.py`'s prior-52w percentiles) and always slice future offline audits by Large / Mid / Small cap bucket rather than a single blended average.
+  Edit: None — architectural guardrail only (live thresholds stay frozen).
+- **Do NOT add naive trade-size proxies (`Volume / NO_OF_TRADES`) or fake EOD order-book metrics (`OFI` / `VPIN`) (*Campbell, Ramadorai & Schwartz 2009, JFE*; *Cont, Kukanov & Stoikov 2014, JFEC*; *Collin-Dufresne & Fos 2015, JF*):**
+  Why: Algorithmic order-splitting places institutional flow in *both* very small and very large trades (so simple "large average ticket = institutional" fails); true Order Flow Imbalance (`OFI`) requires L1 bid/ask quote updates absent from daily NSE bhavcopy and applies to short-interval pressure; stealth accumulators intentionally hide on liquid days via passive limit orders. Stockiya's EOD edge lives in multi-week base integrity + self-normalized volume + patient Stage-4 `E3` exits, not complex single-day volume tricks.
+  Edit: None — explicit rejection to prevent feature bloat.
+
+### To-be-watched (Future Offline-Only Candidates — Do NOT Touch Frozen 2027 Live Gates)
+- **Intraday (`Open → Close`) volume alignment & per-stock Llorente $C_2$ (*Barardehi, Bernhardt, Ruchti & Weidenmier 2021, RAPS*; *Llorente et al. 2002, RFS*):** Close-to-close `OBV` and `up_down_vol_ratio` treat gap-up intraday fades (`Open >> PrevClose` sold down all session) as bullish accumulation, and daily watchlist gates do not yet distinguish continuation ($C_2 > 0$) vs. reversal ($C_2 < 0$) stocks.
+  Edit: Wired strictly **read-only** (`STOCKYA_VOLUME_REGIME=1`, zero gate/score impact) in `backend/indicators.py`, `backend/accumulation_watchlist.py`, and `frontend/src/components/TechnicalMetricsDrawer.tsx` (`Vol Regime (RO)` + `Intra Buy %` + `C2`).
+  Need: Leave all frozen 2026-12-25 live gates untouched through 2027 maturity; only promote into ranking/gating after offline Large / Mid / Small OOS validation (`2022–2024` vs. `2025–2026`, excl top-1) proves clear lift without entry-veto drag.
+
+
 

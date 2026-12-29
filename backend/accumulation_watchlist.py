@@ -75,6 +75,7 @@ from .indicators import (
     sma_slope_pct,
     up_down_vol_ratio,
     upper_third_ratio,
+    volume_regime_arrays,
 )
 from .pipeline import PipelineResult
 from .smart_money import AD_SLOPE_DISTRIBUTION_MAX, CMF_DISTRIBUTION_MAX
@@ -189,6 +190,16 @@ def strong_base_guard_enabled() -> bool:
     )
 
 
+def volume_regime_enabled() -> bool:
+    """Default ON; set STOCKYA_VOLUME_REGIME=0 to omit read-only EOD volume regime diagnostics.
+
+    Strictly read-only (never affects QUALIFY, DROP, PROMOTE, EXIT, or watch_score).
+    """
+    return os.environ.get("STOCKYA_VOLUME_REGIME", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
 def effective_min_watch_days() -> int:
     """Active minimum clean watch sessions (10d in Strong-Base v2; 5d when guard disabled)."""
     return MIN_WATCH_DAYS if strong_base_guard_enabled() else LEGACY_MIN_WATCH_DAYS
@@ -282,6 +293,7 @@ def _precompute_causal_arrays(df: pd.DataFrame) -> dict[str, np.ndarray]:
     Reusing these across cold-start seeding (35 bars) and missed-session replay
     (up to 15 bars) cuts Phase 2 CPU from ~3 minutes to < 1 second for 350 stocks.
     """
+    o = df["Open"].to_numpy(dtype=float) if "Open" in df.columns else None
     c = df["Close"].to_numpy(dtype=float)
     h = df["High"].to_numpy(dtype=float)
     l = df["Low"].to_numpy(dtype=float)
@@ -320,6 +332,7 @@ def _precompute_causal_arrays(df: pd.DataFrame) -> dict[str, np.ndarray]:
         ewm10_arr = np.zeros_like(c)
 
     return {
+        "open": o,
         "close": c,
         "high": h,
         "low": l,
@@ -403,6 +416,8 @@ def compute_bar_snapshot(
         return None
     try:
         pre = _precomputed if _precomputed is not None else _precompute_causal_arrays(df.iloc[:end])
+        o_all = pre.get("open")
+        o = o_all[:end] if o_all is not None else None
         c = pre["close"][:end]
         h = pre["high"][:end]
         l = pre["low"][:end]
@@ -536,6 +551,17 @@ def compute_bar_snapshot(
         rs_60d = _compute_rs_60d(sub_df, index_close) if index_close is not None else None
         rs_120d = _compute_rs_nd(sub_df, index_close, 120) if index_close is not None else None
 
+        # Read-only peer-reviewed EOD Volume Regime diagnostics (NEVER gates trades)
+        if volume_regime_enabled() and o is not None:
+            vr = volume_regime_arrays(o, c, v)
+        else:
+            vr = {
+                "vol_regime": None,
+                "intraday_buy_pct": None,
+                "llorente_c2": None,
+                "dturn_ratio": None,
+            }
+
         return {
             "close": cl,
             "prev_close": prev_cl,
@@ -587,6 +613,10 @@ def compute_bar_snapshot(
             "delivery_level": deliv_level,
             "delivery_trend": deliv_trend,
             "delivery_weak": deliv_weak,
+            "vol_regime": vr["vol_regime"],
+            "intraday_buy_pct": vr["intraday_buy_pct"],
+            "llorente_c2": vr["llorente_c2"],
+            "dturn_ratio": vr["dturn_ratio"],
         }
     except Exception:
         log.exception("compute_bar_snapshot failed")
@@ -931,6 +961,10 @@ def build_technical_metrics(snap: dict) -> dict:
         "rs_120d": _rd(snap.get("rs_120d"), 1),
         "delivery_pct": _rd(snap.get("delivery_pct"), 1),
         "delivery_trend": snap.get("delivery_trend"),
+        "vol_regime": snap.get("vol_regime"),
+        "intraday_buy_pct": _rd(snap.get("intraday_buy_pct"), 1),
+        "llorente_c2": _rd(snap.get("llorente_c2"), 3),
+        "dturn_ratio": _rd(snap.get("dturn_ratio"), 2),
         "flags": {
             "hr": bool(snap.get("hr_ok")),
             "dv": bool(snap.get("dv_ok")),

@@ -791,6 +791,10 @@ export interface TechnicalMetrics {
   rs_120d?: number | null
   delivery_pct?: number | null
   delivery_trend?: string | null
+  vol_regime?: 'accumulating' | 'stable' | 'distributing' | 'unknown' | null
+  intraday_buy_pct?: number | null
+  llorente_c2?: number | null
+  dturn_ratio?: number | null
   flags?: {
     hr: boolean
     dv: boolean

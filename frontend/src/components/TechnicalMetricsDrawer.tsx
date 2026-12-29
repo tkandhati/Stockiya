@@ -186,6 +186,42 @@ export function TechnicalMetricsDrawer({
               </span>{' '}
               / {fmtSigned(metrics.ewm_10, 2, '')}
             </dd>
+            <dt
+              className="text-slate-500"
+              title="Read-only EOD volume regime from Open->Close buy share, Llorente C2 persistence, and 20d/120d turnover (never gates BUY/EXIT)"
+            >
+              Vol Regime (RO)
+            </dt>
+            <dd className="text-right">
+              {metrics.vol_regime === 'accumulating' ? (
+                <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                  ACCUM
+                </span>
+              ) : metrics.vol_regime === 'distributing' ? (
+                <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
+                  DIST
+                </span>
+              ) : metrics.vol_regime === 'stable' ? (
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                  STABLE
+                </span>
+              ) : (
+                <span className="text-slate-400">—</span>
+              )}
+              {metrics.intraday_buy_pct != null && (
+                <span className="ml-1.5 text-slate-600">
+                  {metrics.intraday_buy_pct.toFixed(0)}%
+                </span>
+              )}
+              {metrics.llorente_c2 != null && (
+                <span
+                  className={`ml-1 ${tone(metrics.llorente_c2, -0.02)}`}
+                  title="Llorente et al. (2002) 120d C2: >0 high-vol continuation, <0 mean-reversion/hedging"
+                >
+                  (C2 {fmtSigned(metrics.llorente_c2, 2, '')})
+                </span>
+              )}
+            </dd>
           </dl>
         </div>
       </div>
