@@ -61,6 +61,20 @@ def _clean(symbol: str) -> str:
     return symbol[:-3] if symbol.endswith(".NS") else symbol
 
 
+def _cap_tag(row: dict) -> str:
+    """Compact market-cap category & rank cell (e.g. 'LARGE #12')."""
+    from .universe import cap_category, market_cap_rank
+    sym = str(row.get("symbol") or "")
+    cat = row.get("cap_category") or cap_category(sym)
+    rk = row.get("mcap_rank") if row.get("mcap_rank") is not None else market_cap_rank(sym)
+    return f"{cat} #{rk}" if rk is not None else str(cat)
+
+
+def _cap_order(row: dict) -> tuple:
+    from .universe import cap_sort_key
+    return cap_sort_key(str(row.get("symbol") or ""))
+
+
 def _status_phrase(pick: dict) -> str:
     """One-word stage summary from the gate-confirmation status."""
     status = ((pick.get("gate_confirmation_status") or {}).get("status") or "").lower()
@@ -194,12 +208,19 @@ def _funnel_block(funnel: dict) -> list[str]:
 
 
 def _watchlist_block(wl: Optional[dict], limit: int = 10) -> list[str]:
-    """Compact summary of the Early-Accumulation Watchlist (active + drops)."""
+    """Compact summary of the Early-Accumulation Watchlist (active + drops),
+    ordered by Market-Cap Category (LARGE -> MID -> SMALL) & Stock."""
     if not wl or not isinstance(wl, dict):
         return []
     stats = wl.get("stats") or {}
-    active = (wl.get("active") or [])[:limit]
+    active = sorted((wl.get("active") or [])[:limit], key=_cap_order)
     dropped = wl.get("dropped_today") or []
+    by_cat = stats.get("by_category") or {}
+    cat_bits = [
+        f"{cat}: {by_cat[cat].get('active_buys', 0)} BUY / {by_cat[cat].get('watch', 0)} watch"
+        for cat in ("LARGE", "MID", "SMALL")
+        if cat in by_cat
+    ]
     lines = [
         "## Early-Accumulation Watchlist",
         "",
@@ -211,11 +232,13 @@ def _watchlist_block(wl: Optional[dict], limit: int = 10) -> list[str]:
             f"Promoted to BUY: **{stats.get('promoted_today', 0)}**"
         ),
     ]
+    if cat_bits:
+        lines.append("By category (Top 400): " + " · ".join(cat_bits))
     if active:
         lines.extend([
             "",
-            "| Symbol | Days | Status | Price | Pivot (20d) | To Pivot | Support | 52w % | OBV-20d | Score |",
-            "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+            "| Category | Symbol | Days | Status | Price | Pivot (20d) | To Pivot | Support | 52w % | OBV-20d | Score |",
+            "|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for row in active:
             sym = _clean(str(row.get("symbol") or "?"))
@@ -228,7 +251,7 @@ def _watchlist_block(wl: Optional[dict], limit: int = 10) -> list[str]:
             o20 = f"{row['obv_20d']:+.1f}%" if isinstance(row.get("obv_20d"), (int, float)) else "—"
             sc = f"{row['watch_score']:.0f}" if isinstance(row.get("watch_score"), (int, float)) else "—"
             lines.append(
-                f"| **{sym}** | {row.get('days_watched', 1)}d | {st} | {px} | {piv} | {dist} | {sup} | {p52} | {o20} | {sc} |"
+                f"| {_cap_tag(row)} | **{sym}** | {row.get('days_watched', 1)}d | {st} | {px} | {piv} | {dist} | {sup} | {p52} | {o20} | {sc} |"
             )
     if dropped:
         lines.append("")
@@ -241,17 +264,21 @@ def _watchlist_block(wl: Optional[dict], limit: int = 10) -> list[str]:
 
 
 def _demand_30d_block(rows: Optional[list[dict]], limit: int = 10) -> list[str]:
-    """Compact table of top stocks building volume accumulation for 30-day demand."""
+    """Compact table of top stocks building volume accumulation for 30-day demand,
+    ordered by Market-Cap Category & Stock."""
     if not rows:
         return []
-    top = [r for r in rows if (r.get("demand_30d_score") or 0) > 0][:limit]
+    top = sorted(
+        [r for r in rows if (r.get("demand_30d_score") or 0) > 0][:limit],
+        key=_cap_order,
+    )
     if not top:
         return []
     lines = [
         "## 30-day high-demand accumulation watch (from rolling profiles)",
         "",
-        "| Symbol | Demand 30d | Streak | 15d Accum | Composite | OBV-30d | Deliv % |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Category | Symbol | Demand 30d | Streak | 15d Accum | Composite | OBV-30d | Deliv % |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for r in top:
         sym = _clean(str(r.get("symbol") or "?"))
@@ -265,7 +292,7 @@ def _demand_30d_block(rows: Optional[list[dict]], limit: int = 10) -> list[str]:
         comp_s = f"{comp:.2f}" if isinstance(comp, (int, float)) else "—"
         obv_s = f"{obv30:+.1f}%" if isinstance(obv30, (int, float)) else "—"
         del_s = f"{deliv:.0f}%" if isinstance(deliv, (int, float)) else "—"
-        lines.append(f"| **{sym}** | {d30_s} | {st}d | {a15}/15 | {comp_s} | {obv_s} | {del_s} |")
+        lines.append(f"| {_cap_tag(r)} | **{sym}** | {d30_s} | {st}d | {a15}/15 | {comp_s} | {obv_s} | {del_s} |")
     return lines
 
 

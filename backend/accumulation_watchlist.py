@@ -85,6 +85,12 @@ from .strict_shield import (
     intraday_guard_enabled,
     unusual_vol_enabled,
 )
+from .universe import (
+    CAP_CATEGORIES,
+    cap_category,
+    cap_sort_key,
+    market_cap_rank,
+)
 
 log = logging.getLogger("accumulation_watchlist")
 IST = ZoneInfo("Asia/Kolkata")
@@ -1019,6 +1025,8 @@ def build_technical_metrics(snap: dict) -> dict:
 
 def assess_active_buy_flow(snap: dict) -> str:
     """Return 'selling_warning' when institutional distribution appears, else 'intact'."""
+    if snap.get("dv_ok") is False:
+        return "selling_warning"
     if not snap.get("mf_clean"):
         return "selling_warning"
     if snap.get("delivery_weak"):
@@ -1107,19 +1115,18 @@ def classify_daily_entry_status(
     return "safe_entry"
 
 
+def _attach_cap_meta(row: dict) -> dict:
+    """Stamp canonical SEBI market-cap category & rank onto an analysis row."""
+    sym = str(row.get("symbol") or "")
+    row["cap_category"] = cap_category(sym)
+    row["mcap_rank"] = market_cap_rank(sym)
+    return row
+
+
 def _active_buy_sort_key(b: dict) -> tuple:
-    status_ord = {
-        "safe_entry": 3,
-        "missed_early_entry": 2,
-        "review": 1,
-        "stale": 0,
-    }
-    return (
-        status_ord.get(str(b.get("entry_status") or ""), 0),
-        1 if b.get("flow_status") == "intact" else 0,
-        str(b.get("promoted_date") or ""),
-        float(b.get("watch_score") or 0.0),
-    )
+    """Order every Active BUY analysis by Category (LARGE -> MID -> SMALL),
+    then market-cap rank ascending, then symbol."""
+    return cap_sort_key(str(b.get("symbol") or ""))
 
 
 def refresh_daily_active_buys_summary(watchlist_snapshot: dict) -> None:
@@ -1129,6 +1136,7 @@ def refresh_daily_active_buys_summary(watchlist_snapshot: dict) -> None:
     if not isinstance(buys, list):
         return
     for b in buys:
+        _attach_cap_meta(b)
         is_stale = bool(b.get("stale"))
         pct = float(b.get("pct_from_trigger") or 0.0)
         flow_st = str(b.get("flow_status") or "intact")
@@ -1136,13 +1144,21 @@ def refresh_daily_active_buys_summary(watchlist_snapshot: dict) -> None:
         b["entry_status"] = classify_daily_entry_status(
             pct, flow_st, wk_tier, is_stale=is_stale,
         )
-    buys.sort(key=_active_buy_sort_key, reverse=True)
+    buys.sort(key=_active_buy_sort_key)
     stats = watchlist_snapshot.get("stats")
     if isinstance(stats, dict):
         stats["safe_entry_count"] = sum(1 for b in buys if b.get("entry_status") == "safe_entry")
         stats["missed_entry_count"] = sum(1 for b in buys if b.get("entry_status") == "missed_early_entry")
         stats["review_count"] = sum(1 for b in buys if b.get("entry_status") == "review")
         stats["stale_count"] = sum(1 for b in buys if b.get("entry_status") == "stale")
+        if isinstance(stats.get("by_category"), dict):
+            for cat in (*CAP_CATEGORIES, "OTHER"):
+                if cat in stats["by_category"]:
+                    cat_buys = [b for b in buys if b.get("cap_category") == cat]
+                    stats["by_category"][cat]["active_buys"] = len(cat_buys)
+                    stats["by_category"][cat]["safe_entry"] = sum(
+                        1 for b in cat_buys if b.get("entry_status") == "safe_entry"
+                    )
 
 
 def _refresh_active_buy_fields(buy_entry: dict, snap: dict) -> None:
@@ -1695,16 +1711,21 @@ def update_watchlist_from_run(
                 is_stale=False,
             )
 
-    # Sort Persistent Active BUYs: SAFE_ENTRY first, then MISSED_EARLY, REVIEW, STALE
+    # Stamp canonical market-cap category & rank onto every active BUY and watchlist row
+    for b in active_buys.values():
+        _attach_cap_meta(b)
+    for e in active.values():
+        _attach_cap_meta(e)
+
+    # Order Persistent Active BUYs by Category (LARGE -> MID -> SMALL), then Market-Cap Rank / Stock
     active_buys_sorted = sorted(
         active_buys.values(),
         key=_active_buy_sort_key,
-        reverse=True,
     )
 
     min_days = effective_min_watch_days()
-    # Sort active watchlist for display: armed (>= min_days) + highest watch_score first
-    active_sorted = sorted(
+    # Select top watch display candidates by quality, then order cleanly by Category & Stock
+    active_by_quality = sorted(
         active.values(),
         key=lambda e: (
             1 if int(e.get("days_watched") or 0) >= min_days else 0,
@@ -1712,6 +1733,10 @@ def update_watchlist_from_run(
             -(abs(float(e.get("distance_to_pivot_pct") or 99.0))),
         ),
         reverse=True,
+    )
+    active_sorted = sorted(
+        active_by_quality[:MAX_ACTIVE_DISPLAY],
+        key=lambda e: cap_sort_key(str(e.get("symbol") or "")),
     )
 
     # Update rolling history logs (deduplicated by symbol+date on same-day refresh)
@@ -1721,7 +1746,7 @@ def update_watchlist_from_run(
         d for d in (state.get("recent_drops") or [])
         if (d.get("dropped_date"), d.get("symbol")) not in new_drop_keys
     ]
-    recent_drops = (new_drops_all + prior_drops)[:MAX_RECENT_DROPS]
+    recent_drops = [_attach_cap_meta(dict(d)) for d in (new_drops_all + prior_drops)[:MAX_RECENT_DROPS]]
 
     new_promos_all = promoted_today + replayed_promos
     new_promo_keys = {(p.get("promoted_date"), p.get("symbol")) for p in new_promos_all}
@@ -1729,7 +1754,7 @@ def update_watchlist_from_run(
         p for p in (state.get("recent_promotions") or [])
         if (p.get("promoted_date"), p.get("symbol")) not in new_promo_keys
     ]
-    recent_promotions = (new_promos_all + prior_promos)[:MAX_RECENT_DROPS]
+    recent_promotions = [_attach_cap_meta(dict(p)) for p in (new_promos_all + prior_promos)[:MAX_RECENT_DROPS]]
 
     new_fails_all = failed_buys_today + replayed_failed_buys
     new_fail_keys = {(f.get("dropped_date"), f.get("symbol")) for f in new_fails_all}
@@ -1737,7 +1762,10 @@ def update_watchlist_from_run(
         f for f in (state.get("recent_failed_buys") or [])
         if (f.get("dropped_date"), f.get("symbol")) not in new_fail_keys
     ]
-    recent_failed_buys = (new_fails_all + prior_fails)[:MAX_RECENT_DROPS]
+    recent_failed_buys = [_attach_cap_meta(dict(f)) for f in (new_fails_all + prior_fails)[:MAX_RECENT_DROPS]]
+    promoted_today = [_attach_cap_meta(dict(p)) for p in promoted_today]
+    dropped_today = [_attach_cap_meta(dict(d)) for d in dropped_today]
+    failed_buys_today = [_attach_cap_meta(dict(f)) for f in failed_buys_today]
 
     # If ZERO symbols had a fresh bar beyond `last_updated`, keep `last_updated`
     # untouched so when fresh EOD data arrives tomorrow, the missed date still replays.
@@ -1764,17 +1792,30 @@ def update_watchlist_from_run(
     if persist:
         save_state(new_state, state_path)
 
-    armed_count = sum(1 for e in active_sorted if int(e.get("days_watched") or 0) >= min_days)
+    armed_count = sum(1 for e in active_by_quality if int(e.get("days_watched") or 0) >= min_days)
     safe_entry_cnt = sum(1 for b in active_buys_sorted if b.get("entry_status") == "safe_entry")
     missed_entry_cnt = sum(1 for b in active_buys_sorted if b.get("entry_status") == "missed_early_entry")
     review_cnt = sum(1 for b in active_buys_sorted if b.get("entry_status") == "review")
     stale_cnt = sum(1 for b in active_buys_sorted if b.get("entry_status") == "stale")
+    by_category = {}
+    for cat in (*CAP_CATEGORIES, "OTHER"):
+        c_buys = [b for b in active_buys_sorted if b.get("cap_category") == cat]
+        c_watch = [e for e in active_by_quality if e.get("cap_category") == cat]
+        if cat != "OTHER" or c_buys or c_watch:
+            by_category[cat] = {
+                "active_buys": len(c_buys),
+                "safe_entry": sum(1 for b in c_buys if b.get("entry_status") == "safe_entry"),
+                "watch": len(c_watch),
+                "armed": sum(1 for e in c_watch if int(e.get("days_watched") or 0) >= min_days),
+            }
     closest = None
-    armed_list = [e for e in active_sorted if int(e.get("days_watched") or 0) >= min_days]
+    armed_list = [e for e in active_by_quality if int(e.get("days_watched") or 0) >= min_days]
     if armed_list:
         closest_entry = max(armed_list, key=lambda e: float(e.get("distance_to_pivot_pct") or -99.0))
         closest = {
             "symbol": closest_entry["symbol"],
+            "cap_category": closest_entry.get("cap_category"),
+            "mcap_rank": closest_entry.get("mcap_rank"),
             "distance_to_pivot_pct": closest_entry.get("distance_to_pivot_pct"),
             "pivot_high": closest_entry.get("pivot_high"),
         }
@@ -1786,7 +1827,7 @@ def update_watchlist_from_run(
         "max_hold_days": ACTIVE_BUY_MAX_HOLD_DAYS,
         "safe_entry_band_pct": ACTIVE_BUY_SAFE_BAND_PCT,
         "active_buys": active_buys_sorted,
-        "active": active_sorted[:MAX_ACTIVE_DISPLAY],
+        "active": active_sorted,
         "promoted_today": promoted_today,
         "dropped_today": dropped_today,
         "failed_buys_today": failed_buys_today,
@@ -1802,13 +1843,14 @@ def update_watchlist_from_run(
             "stale_count": stale_cnt,
             "failed_buys_today": len(failed_buys_today),
             "replayed_sessions": len(replayed_dates),
-            "active_total": len(active_sorted),
+            "active_total": len(active_by_quality),
             "armed_for_breakout": armed_count,
-            "building_base": len(active_sorted) - armed_count,
+            "building_base": len(active_by_quality) - armed_count,
             "added_today": len(added_today),
             "dropped_today": len(dropped_today),
             "promoted_today": len(promoted_today),
             "closest_to_pivot": closest,
+            "by_category": by_category,
         },
     }
     return promoted_pairs, snapshot

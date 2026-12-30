@@ -858,6 +858,8 @@ export interface WeeklyMetrics {
 
 export interface WeeklyActiveBuyRow {
   symbol: string
+  cap_category?: 'LARGE' | 'MID' | 'SMALL' | 'OTHER' | string | null
+  mcap_rank?: number | null
   company?: string | null
   sector?: string | null
   promoted_week: string
@@ -883,6 +885,8 @@ export interface WeeklyActiveBuyRow {
 
 export interface WeeklyWatchRow {
   symbol: string
+  cap_category?: 'LARGE' | 'MID' | 'SMALL' | 'OTHER' | string | null
+  mcap_rank?: number | null
   company?: string | null
   sector?: string | null
   week_ending: string
@@ -898,6 +902,8 @@ export interface WeeklyWatchRow {
 
 export interface WeeklyExitRecord {
   symbol: string
+  cap_category?: 'LARGE' | 'MID' | 'SMALL' | 'OTHER' | string | null
+  mcap_rank?: number | null
   company?: string | null
   sector?: string | null
   promoted_week?: string | null
@@ -937,6 +943,8 @@ export interface WeeklyAccumulationSnapshot {
 
 export interface PersistentActiveBuyRow {
   symbol: string
+  cap_category?: 'LARGE' | 'MID' | 'SMALL' | 'OTHER' | string | null
+  mcap_rank?: number | null
   company?: string | null
   sector?: string | null
   promoted_date: string
@@ -977,6 +985,8 @@ export interface PersistentActiveBuyRow {
 
 export interface WatchlistActiveRow {
   symbol: string
+  cap_category?: 'LARGE' | 'MID' | 'SMALL' | 'OTHER' | string | null
+  mcap_rank?: number | null
   company?: string | null
   sector?: string | null
   added_date: string
@@ -1009,6 +1019,8 @@ export interface WatchlistActiveRow {
 
 export interface WatchlistDropRow {
   symbol: string
+  cap_category?: 'LARGE' | 'MID' | 'SMALL' | 'OTHER' | string | null
+  mcap_rank?: number | null
   company?: string | null
   sector?: string | null
   source?: 'watchlist' | 'active_buy' | string
@@ -1068,6 +1080,8 @@ export interface AccumulationWatchlistSnapshot {
 
 export interface MyHoldingRow {
   symbol: string
+  cap_category?: 'LARGE' | 'MID' | 'SMALL' | 'OTHER' | string | null
+  mcap_rank?: number | null
   company?: string | null
   sector?: string | null
   in_universe: boolean

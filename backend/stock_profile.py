@@ -301,9 +301,14 @@ def build_row_from_result(
         if isinstance(br_obj, dict):
             buy_verdict = br_obj.get("verdict")
 
+    from .universe import cap_category, market_cap_rank
+
+    sym = getattr(res, "symbol", "")
     return {
         "date": today_iso,
-        "symbol": getattr(res, "symbol", ""),
+        "symbol": sym,
+        "cap_category": cap_category(sym),
+        "mcap_rank": market_cap_rank(sym),
         "close": _round(close, 2),
         "vol": _int_or_none(vol),
         "vol_ratio": _round(vol_ratio, 2),

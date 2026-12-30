@@ -45,6 +45,12 @@ import pandas as pd
 from .indicators import intraday_buy_vol_share_arrays
 from .pipeline import PipelineResult
 from .strict_shield import dump_memory_enabled, intraday_guard_enabled
+from .universe import (
+    CAP_CATEGORIES,
+    cap_category,
+    cap_sort_key,
+    market_cap_rank,
+)
 
 log = logging.getLogger("weekly_accumulation")
 IST = ZoneInfo("Asia/Kolkata")
@@ -1260,6 +1266,8 @@ def update_weekly_from_run(
             dw = weekly_delivery_lookup.get(sym)
             watch_rows.append({
                 "symbol": sym,
+                "cap_category": cap_category(sym),
+                "mcap_rank": market_cap_rank(sym),
                 "company": (res.snapshot or {}).get("company") or sym,
                 "sector": (res.snapshot or {}).get("sector") or "",
                 "week_ending": latest_completed_wk,
@@ -1274,11 +1282,17 @@ def update_weekly_from_run(
             })
 
     watch_rows.sort(key=lambda r: (float(r.get("score") or 0.0), float(r.get("off_ceiling_pct") or -99.0)), reverse=True)
+    watch_display = sorted(
+        watch_rows[:MAX_WEEKLY_WATCH_DISPLAY],
+        key=lambda r: cap_sort_key(str(r.get("symbol") or "")),
+    )
 
     # Mark any Weekly Active BUY whose data went stale (missing completed bar
     # for `latest_completed_wk` due to fetch failure, suspension, or delisting)
     # so it NEVER retains an unconfirmed green SAFE_ENTRY badge.
     for sym, b_entry in active_buys.items():
+        b_entry["cap_category"] = cap_category(sym)
+        b_entry["mcap_rank"] = market_cap_rank(sym)
         is_stale = b_entry.get("last_week_ending") != latest_completed_wk
         b_entry["stale"] = is_stale
         if is_stale:
@@ -1290,29 +1304,24 @@ def update_weekly_from_run(
                 is_stale=False,
             )
 
-    # Sort Weekly Active BUYs: EXIT_ALERT first (needs immediate review!), then WEAKENING, then SAFE_ENTRY intact, STALE last
-    tier_ord = {"exit_alert": 3, "weakening": 2, "intact": 1}
-    status_ord = {"safe_entry": 3, "missed_early_entry": 2, "review": 1, "stale": 0}
+    # Order Weekly Active BUYs by Category (LARGE -> MID -> SMALL), then Market-Cap Rank / Stock
     active_buys_sorted = sorted(
         active_buys.values(),
-        key=lambda b: (
-            0 if b.get("stale") else 1,
-            tier_ord.get((b.get("alert") or {}).get("tier") or "intact", 0),
-            status_ord.get(str(b.get("entry_status") or ""), 0),
-            str(b.get("promoted_week") or ""),
-            float(b.get("score") or 0.0),
-        ),
-        reverse=True,
+        key=lambda b: cap_sort_key(str(b.get("symbol") or "")),
     )
 
-    # Deduplicate recent exits
+    # Deduplicate recent exits and stamp cap metadata
     seen_ex: set[tuple] = set()
     dedup_exits: list[dict] = []
     for ex in recent_exits:
         k = (ex.get("symbol"), ex.get("exit_week"))
         if k not in seen_ex:
             seen_ex.add(k)
-            dedup_exits.append(ex)
+            ex_copy = dict(ex)
+            ex_sym = str(ex_copy.get("symbol") or "")
+            ex_copy["cap_category"] = cap_category(ex_sym)
+            ex_copy["mcap_rank"] = market_cap_rank(ex_sym)
+            dedup_exits.append(ex_copy)
     dedup_exits = dedup_exits[:MAX_WEEKLY_RECENT_EXITS]
 
     new_state = {
@@ -1332,6 +1341,19 @@ def update_weekly_from_run(
     safe_c = sum(1 for b in active_buys_sorted if b.get("entry_status") == "safe_entry")
     review_c = sum(1 for b in active_buys_sorted if b.get("entry_status") == "review")
     stale_c = sum(1 for b in active_buys_sorted if b.get("entry_status") == "stale")
+    by_category = {}
+    for cat in (*CAP_CATEGORIES, "OTHER"):
+        c_buys = [b for b in active_buys_sorted if b.get("cap_category") == cat]
+        c_watch = [w for w in watch_rows if w.get("cap_category") == cat]
+        if cat != "OTHER" or c_buys or c_watch:
+            by_category[cat] = {
+                "active_buys": len(c_buys),
+                "safe_entry": sum(1 for b in c_buys if b.get("entry_status") == "safe_entry"),
+                "exit_alert": sum(
+                    1 for b in c_buys if not b.get("stale") and (b.get("alert") or {}).get("tier") == "exit_alert"
+                ),
+                "watch": len(c_watch),
+            }
 
     return {
         "completed_week_ending": latest_completed_wk,
@@ -1342,7 +1364,7 @@ def update_weekly_from_run(
         "max_hold_weeks": WEEKLY_MAX_HOLD_WEEKS,
         "safe_entry_band_pct": WEEKLY_SAFE_BAND_PCT,
         "active_buys": active_buys_sorted,
-        "watch": watch_rows[:MAX_WEEKLY_WATCH_DISPLAY],
+        "watch": watch_display,
         "recent_exits": dedup_exits[:10],
         "replayed_weeks": replayed_weeks,
         "stats": {
@@ -1355,5 +1377,6 @@ def update_weekly_from_run(
             "exit_alert_count": exit_c,
             "watch_total": len(watch_rows),
             "new_buys_this_week": new_buys_this_week,
+            "by_category": by_category,
         },
     }

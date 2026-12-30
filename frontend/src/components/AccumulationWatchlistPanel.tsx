@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { fmtINR } from '../api'
 import type { AccumulationWatchlistSnapshot } from '../types'
+import { CapBadge, CapGroupRow, groupByCapCategory } from './CapBadge'
 import { TechnicalMetricsDrawer } from './TechnicalMetricsDrawer'
 
 /**
@@ -102,34 +103,50 @@ export function AccumulationWatchlistPanel({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {active.map((row) => {
-                const symClean = row.symbol.replace(/\.NS$/i, '')
-                const dist = row.distance_to_pivot_pct
-                const nearPivot = dist != null && dist >= -3.0
-                const isOpen = !!expanded[row.symbol]
-                return (
-                  <Fragment key={row.symbol}>
-                    <tr
-                      onClick={() => toggle(row.symbol)}
-                      className="cursor-pointer transition hover:bg-slate-50"
-                    >
-                      <td className="px-4 py-3">
-                        <div className="flex items-center gap-1.5">
-                          {isOpen ? (
-                            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
-                          )}
-                          <span className="font-semibold text-slate-900">
-                            {symClean}
-                          </span>
-                        </div>
-                        {(row.sector || (row.company && row.company !== row.symbol)) && (
-                          <div className="ml-5 max-w-[200px] truncate text-xs text-slate-500">
-                            {row.sector ? row.sector : row.company}
-                          </div>
-                        )}
-                      </td>
+              {(() => {
+                const groups = groupByCapCategory(active)
+                const showHeaders = groups.length > 1
+                return groups.map((grp) => (
+                  <Fragment key={grp.category}>
+                    {showHeaders && (
+                      <CapGroupRow
+                        category={grp.category}
+                        colSpan={7}
+                        count={grp.rows.length}
+                      />
+                    )}
+                    {grp.rows.map((row) => {
+                      const symClean = row.symbol.replace(/\.NS$/i, '')
+                      const dist = row.distance_to_pivot_pct
+                      const nearPivot = dist != null && dist >= -3.0
+                      const isOpen = !!expanded[row.symbol]
+                      return (
+                        <Fragment key={row.symbol}>
+                          <tr
+                            onClick={() => toggle(row.symbol)}
+                            className="cursor-pointer transition hover:bg-slate-50"
+                          >
+                            <td className="px-4 py-3">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {isOpen ? (
+                                  <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                                )}
+                                <span className="font-semibold text-slate-900">
+                                  {symClean}
+                                </span>
+                                <CapBadge
+                                  category={row.cap_category}
+                                  rank={row.mcap_rank}
+                                />
+                              </div>
+                              {(row.sector || (row.company && row.company !== row.symbol)) && (
+                                <div className="ml-5 max-w-[200px] truncate text-xs text-slate-500">
+                                  {row.sector ? row.sector : row.company}
+                                </div>
+                              )}
+                            </td>
 
                       <td className="px-3 py-3 text-center">
                         {row.armed ? (
@@ -211,8 +228,11 @@ export function AccumulationWatchlistPanel({
                       </tr>
                     )}
                   </Fragment>
-                )
-              })}
+                      )
+                    })}
+                  </Fragment>
+                ))
+              })()}
             </tbody>
           </table>
         </div>

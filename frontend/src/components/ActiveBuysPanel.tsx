@@ -2,6 +2,7 @@ import { Fragment, useState } from 'react'
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, TrendingUp } from 'lucide-react'
 import { fmtINR } from '../api'
 import type { PersistentActiveBuyRow } from '../types'
+import { CapBadge, CapGroupRow, groupByCapCategory } from './CapBadge'
 import { TechnicalMetricsDrawer } from './TechnicalMetricsDrawer'
 
 /**
@@ -121,37 +122,53 @@ export function ActiveBuysPanel({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {activeBuys.map((row) => {
-                const symClean = row.symbol.replace(/\.NS$/i, '')
-                const isOpen = !!expanded[row.symbol]
-                const isSafe = row.entry_status === 'safe_entry'
-                const isWarn = row.flow_status === 'selling_warning'
-                return (
-                  <Fragment key={row.symbol}>
-                    <tr
-                      onClick={() => toggle(row.symbol)}
-                      className="cursor-pointer transition hover:bg-slate-50"
-                    >
-                      <td className="px-4 py-3">
-                        <div className="flex items-center gap-1.5">
-                          {isOpen ? (
-                            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
-                          )}
-                          <span className="font-semibold text-slate-900">
-                            {symClean}
-                          </span>
-                          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-slate-600">
-                            {row.trigger_kind === 'pocket_pivot' ? 'PP' : 'BR'}
-                          </span>
-                        </div>
-                        {(row.sector || (row.company && row.company !== row.symbol)) && (
-                          <div className="ml-5 max-w-[200px] truncate text-xs text-slate-500">
-                            {row.sector ? `${row.sector}` : row.company}
-                          </div>
-                        )}
-                      </td>
+              {(() => {
+                const groups = groupByCapCategory(activeBuys)
+                const showHeaders = groups.length > 1
+                return groups.map((grp) => (
+                  <Fragment key={grp.category}>
+                    {showHeaders && (
+                      <CapGroupRow
+                        category={grp.category}
+                        colSpan={7}
+                        count={grp.rows.length}
+                      />
+                    )}
+                    {grp.rows.map((row) => {
+                      const symClean = row.symbol.replace(/\.NS$/i, '')
+                      const isOpen = !!expanded[row.symbol]
+                      const isSafe = row.entry_status === 'safe_entry'
+                      const isWarn = row.flow_status === 'selling_warning'
+                      return (
+                        <Fragment key={row.symbol}>
+                          <tr
+                            onClick={() => toggle(row.symbol)}
+                            className="cursor-pointer transition hover:bg-slate-50"
+                          >
+                            <td className="px-4 py-3">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {isOpen ? (
+                                  <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                                )}
+                                <span className="font-semibold text-slate-900">
+                                  {symClean}
+                                </span>
+                                <CapBadge
+                                  category={row.cap_category}
+                                  rank={row.mcap_rank}
+                                />
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-slate-600">
+                                  {row.trigger_kind === 'pocket_pivot' ? 'PP' : 'BR'}
+                                </span>
+                              </div>
+                              {(row.sector || (row.company && row.company !== row.symbol)) && (
+                                <div className="ml-5 max-w-[200px] truncate text-xs text-slate-500">
+                                  {row.sector ? `${row.sector}` : row.company}
+                                </div>
+                              )}
+                            </td>
 
                       <td className="px-3 py-3 text-center">
                         {row.entry_status === 'safe_entry' ? (
@@ -283,8 +300,11 @@ export function ActiveBuysPanel({
                       </tr>
                     )}
                   </Fragment>
-                )
-              })}
+                      )
+                    })}
+                  </Fragment>
+                ))
+              })()}
             </tbody>
           </table>
         </div>

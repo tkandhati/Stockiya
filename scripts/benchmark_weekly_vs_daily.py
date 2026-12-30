@@ -48,6 +48,12 @@ if str(_ROOT) not in sys.path:
 
 from backend import accumulation_watchlist as WL
 from backend import weekly_accumulation as WA
+from backend.universe import (
+    CAP_CATEGORIES,
+    cap_category,
+    cap_sort_key,
+    market_cap_rank,
+)
 from scripts.benchmark_regimes import _symbol_from_path, load_ohlcv_file
 
 
@@ -69,6 +75,8 @@ class Trade:
     intra_max_dd_pct: float
     exit_reason: str
     matured_18w: bool
+    cap_category: str = "OTHER"
+    mcap_rank: Optional[int] = None
 
 
 def _bucket_label(dir_path: Path) -> str:
@@ -82,17 +90,17 @@ def _bucket_label(dir_path: Path) -> str:
     return dir_path.name.upper()
 
 
-def _load_top350_set() -> set[str]:
+def _load_top_n_set(n: int = 400) -> set[str]:
     p = _ROOT / "config" / "universe_custom.txt"
     if not p.exists():
         return set()
     syms: list[str] = []
     for line in p.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if not s or s.startswith("#"):
+        s = line.split("#", 1)[0].strip()
+        if not s:
             continue
         syms.append(s if s.endswith(".NS") else f"{s}.NS")
-    return set(syms[:350])
+    return set(syms[:n])
 
 
 def load_multi_dirs(
@@ -100,15 +108,17 @@ def load_multi_dirs(
     end_iso: str,
     *,
     top350_only: bool = False,
+    top_n_only: int = 0,
 ) -> dict[str, tuple[pd.DataFrame, str]]:
     """Load deduplicated OHLCV frames across one or more local directories."""
-    top350 = _load_top350_set() if top350_only else set()
+    eff_top_n = top_n_only if top_n_only > 0 else (350 if top350_only else 0)
+    top_set = _load_top_n_set(eff_top_n) if eff_top_n > 0 else set()
     stocks: dict[str, tuple[pd.DataFrame, str]] = {}
 
     def _add(sym: str, df: Optional[pd.DataFrame], bucket: str) -> None:
         if df is None or df.empty:
             return
-        if top350_only and sym not in top350:
+        if eff_top_n > 0 and sym not in top_set:
             return
         df = df.loc[df.index <= end_iso].copy()
         if getattr(df.index, "tz", None) is not None:
@@ -433,6 +443,8 @@ def execute_trades(
             intra_max_dd_pct=dd,
             exit_reason=exit_reason,
             matured_18w=matured_18w,
+            cap_category=cap_category(symbol),
+            mcap_rank=market_cap_rank(symbol),
         ))
         busy_until_idx = exit_pos
 
@@ -586,7 +598,8 @@ def main() -> int:
     ap.add_argument("--end", default="2026-12-18", help="Latest EOD date (YYYY-MM-DD)")
     ap.add_argument("--split-date", default="2026-01-01", help="Out-of-time split date (YYYY-MM-DD)")
     ap.add_argument("--cost-bps", type=float, default=30.0, help="Round-trip NSE cost in bps (default 30)")
-    ap.add_argument("--top350-only", action="store_true", help="Restrict to config/universe_custom.txt Top-350")
+    ap.add_argument("--top400-only", action="store_true", help="Restrict to config/universe_custom.txt Top-400 (by market cap)")
+    ap.add_argument("--top350-only", action="store_true", help="Restrict to config/universe_custom.txt Top-350 (legacy)")
     ap.add_argument(
         "--ablate-shield",
         action="store_true",
@@ -597,18 +610,22 @@ def main() -> int:
 
     t0 = time.time()
     dirs = [Path(d) for d in args.data_dirs]
-    stocks = load_multi_dirs(dirs, args.end, top350_only=args.top350_only)
+    top_n = 400 if args.top400_only else (350 if args.top350_only else 0)
+    stocks = load_multi_dirs(dirs, args.end, top_n_only=top_n)
     if not stocks:
         print("No eligible OHLCV files found (>= 200 bars).", file=sys.stderr)
         return 1
 
     bucket_counts: dict[str, int] = {}
-    for _, b in stocks.values():
+    cap_counts: dict[str, int] = {}
+    for sym, (_, b) in stocks.items():
         bucket_counts[b] = bucket_counts.get(b, 0) + 1
+        cat = cap_category(sym)
+        cap_counts[cat] = cap_counts.get(cat, 0) + 1
 
     print(
         f"Loaded {len(stocks)} unique real NSE stocks | window {args.start} -> {args.end} "
-        f"| next-session OPEN fills | cost={args.cost_bps:.0f} bps RT | buckets={bucket_counts}"
+        f"| next-session OPEN fills | cost={args.cost_bps:.0f} bps RT | buckets={bucket_counts} | caps={cap_counts}"
     )
 
     if args.ablate_shield:
@@ -745,10 +762,20 @@ def main() -> int:
             p_u = len({t.symbol for t in wa_pp_fixed if t.bucket == b})
             print(f"{b:<14} {bucket_counts[b]:>6} {d_u:>10} {n_u:>10} {p_u:>10}")
 
+    # Table 5: Market-Cap Category Attribution (LARGE 1-100 / MID 101-250 / SMALL 251-400)
+    cap_rows = _cap_category_table(
+        [("Daily StrongBase (4m)", daily_fixed), ("W-A + PP (4m)", wa_pp_fixed), ("W-A + PP (E3-26w)", wa_pp_e2trail)],
+        stocks, args.cost_bps,
+    )
+    if cap_rows:
+        _print_table("TABLE 5: MARKET-CAP CATEGORY ATTRIBUTION (LARGE 1-100 / MID 101-250 / SMALL 251+)", cap_rows)
+    _print_per_stock_by_category("PER-STOCK ANALYSIS ORDERED BY CATEGORY & RANK (Daily 4m + Weekly W-A+PP 4m)", daily_fixed, wa_pp_fixed)
+
     if args.save_json:
         report = {
             "stocks": len(stocks),
             "buckets": bucket_counts,
+            "caps": cap_counts,
             "start": args.start,
             "end": args.end,
             "split_date": args.split_date,
@@ -758,6 +785,7 @@ def main() -> int:
             "exit_comparison": t2_rows,
             "period_1": t3_pre,
             "period_2": t3_post,
+            "cap_category_attribution": cap_rows,
         }
         Path(args.save_json).write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"\nSaved JSON report -> {args.save_json}")
@@ -826,6 +854,49 @@ def _blocked_trade_audit(label: str, base_trades: list[Trade], var_trades: list[
         "blocked_mean": round(st.mean(t.net_ret_pct for t in blocked), 1) if blocked else 0.0,
         "kept_mean": round(st.mean(t.net_ret_pct for t in kept), 1) if kept else 0.0,
     }
+
+
+def _cap_category_table(
+    series_list: list[tuple[str, list[Trade]]],
+    stocks: dict[str, tuple[pd.DataFrame, str]],
+    cost_bps: float,
+) -> list[dict]:
+    """Build per-cap-category summary rows ordered LARGE -> MID -> SMALL -> OTHER."""
+    rows: list[dict] = []
+    present_cats = [
+        cat for cat in (*CAP_CATEGORIES, "OTHER")
+        if any(t.cap_category == cat for _, trs in series_list for t in trs)
+    ]
+    for cat in present_cats:
+        for label, trs in series_list:
+            sub = [t for t in trs if t.cap_category == cat]
+            if sub:
+                rows.append(summarize(f"{cat:<5} | {label}", sub, stocks, cost_bps))
+    return rows
+
+
+def _print_per_stock_by_category(
+    title: str,
+    daily_trades: list[Trade],
+    weekly_trades: list[Trade],
+) -> None:
+    """Print per-stock trade results strictly ordered by Category -> Market-Cap Rank -> Stock."""
+    syms = sorted({t.symbol for t in daily_trades} | {t.symbol for t in weekly_trades}, key=cap_sort_key)
+    if not syms:
+        return
+    print(f"\n=== {title} ===")
+    hdr = f"{'Cat':<6} {'Rank':>5} {'Stock':<14} {'Daily n':>7} {'Daily Mean%':>12} {'Weekly n':>8} {'Weekly Mean%':>13}"
+    print(hdr)
+    print("-" * len(hdr))
+    for sym in syms:
+        cat = cap_category(sym)
+        rk = market_cap_rank(sym)
+        rk_s = f"#{rk}" if rk is not None else "—"
+        dt = [t for t in daily_trades if t.symbol == sym]
+        wt = [t for t in weekly_trades if t.symbol == sym]
+        d_mean = f"{st.mean(t.net_ret_pct for t in dt):+.1f}%" if dt else "—"
+        w_mean = f"{st.mean(t.net_ret_pct for t in wt):+.1f}%" if wt else "—"
+        print(f"{cat:<6} {rk_s:>5} {sym.replace('.NS', ''):<14} {len(dt):>7} {d_mean:>12} {len(wt):>8} {w_mean:>13}")
 
 
 def _print_blocked_audit(title: str, rows: list[dict]) -> None:
@@ -944,6 +1015,22 @@ def run_shield_ablation(
     _print_blocked_audit("BLOCKED-TRADE AUDIT — DAILY 6m (vs Baseline OFF)", d_audit)
     _print_blocked_audit("BLOCKED-TRADE AUDIT — WEEKLY 6m (vs Baseline OFF)", w_audit)
 
+    # Cap-category attribution (LARGE 1-100 / MID 101-250 / SMALL 251-400) for Base vs Full Shield
+    cap_ablation_rows = _cap_category_table(
+        [
+            ("Daily Base (6m)", d_base_6m),
+            ("Daily R1+R2 (6m)", daily_6m["Daily + R1+R2 AntiDist"]),
+            ("Daily Full (6m)", daily_6m["Daily + Full Shield"]),
+            ("Weekly Base (6m)", w_base_6m),
+            ("Weekly Full (6m)", weekly_6m["Weekly + Full Shield"]),
+        ],
+        stocks,
+        cost_bps,
+    )
+    if cap_ablation_rows:
+        _print_table("CAP-CATEGORY ATTRIBUTION (LARGE 1-100 / MID 101-250 / SMALL 251+)", cap_ablation_rows)
+    _print_per_stock_by_category("PER-STOCK ANALYSIS ORDERED BY CATEGORY & RANK (Baseline 6m)", d_base_6m, w_base_6m)
+
     return {
         "stocks": len(stocks),
         "start": start_iso,
@@ -960,6 +1047,7 @@ def run_shield_ablation(
         "weekly_post_split": w_post,
         "blocked_audit_daily_6m": d_audit,
         "blocked_audit_weekly_6m": w_audit,
+        "cap_category_attribution": cap_ablation_rows,
     }
 
 

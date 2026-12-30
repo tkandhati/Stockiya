@@ -381,6 +381,7 @@ def _evaluate_one_holding(
 ) -> dict:
     from . import accumulation_watchlist as _wl
     from . import weekly_accumulation as _wk
+    from .universe import cap_category, market_cap_rank
 
     board_status, d_entry, w_entry = _infer_board_status(
         symbol, daily_snapshot, weekly_snapshot
@@ -391,6 +392,8 @@ def _evaluate_one_holding(
 
     base_row: dict = {
         "symbol": symbol,
+        "cap_category": cap_category(symbol),
+        "mcap_rank": market_cap_rank(symbol),
         "company": company,
         "sector": sector,
         "in_universe": in_universe,

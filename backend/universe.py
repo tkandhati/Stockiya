@@ -308,17 +308,53 @@ def _volume_universe_file() -> Path:
 
 
 def _volume_universe_limit() -> int:
-    """Max symbols to keep in VOLUME_UNIVERSE (default 350; 0 = unlimited).
+    """Max symbols to keep in VOLUME_UNIVERSE (default 400; 0 = unlimited).
 
-    config/universe_custom.txt is ordered top-by-market-cap, so capping at 350
-    keeps the top 350 liquid NSE names while cutting daily scan time and
-    profile count proportionally. Override via STOCKYA_UNIVERSE_LIMIT.
+    config/universe_custom.txt is ordered top-by-market-cap, so capping at 400
+    keeps the top 400 liquid NSE names:
+      - LARGE : ranks   1–100 (SEBI Large Cap)
+      - MID   : ranks 101–250 (SEBI Mid Cap)
+      - SMALL : ranks 251–400 (SEBI Small Cap)
+    Override via STOCKYA_UNIVERSE_LIMIT.
     """
-    raw = os.environ.get("STOCKYA_UNIVERSE_LIMIT", "350")
+    raw = os.environ.get("STOCKYA_UNIVERSE_LIMIT", "400")
     try:
         return max(0, int(float(raw)))
     except (TypeError, ValueError):
-        return 350
+        return 400
+
+
+# --------------------------------------------------------------------------- #
+# Market-cap rank & SEBI cap-category map (deterministic, zero network calls)
+# --------------------------------------------------------------------------- #
+
+LARGE_CAP_MAX_RANK: int = 100   # SEBI Large Cap: top 100 by market cap
+MID_CAP_MAX_RANK: int = 250     # SEBI Mid Cap: ranks 101–250 by market cap
+CAP_CATEGORIES: tuple[str, ...] = ("LARGE", "MID", "SMALL")
+CAP_CATEGORY_ORDER: dict[str, int] = {
+    "LARGE": 1,
+    "MID": 2,
+    "SMALL": 3,
+    "OTHER": 4,
+}
+
+
+def _build_market_cap_rank_map() -> dict[str, int]:
+    """Build 1-indexed market-cap rank lookup from the full ordered universe file
+    (all rows, not just the top-400 cap, so out-of-universe holdings like #403
+    still receive their true rank and SMALL category). Falls back to NIFTY_500."""
+    path = _volume_universe_file()
+    ranked = _read_symbol_file(path)
+    if not ranked:
+        ranked = list(NIFTY_500)
+    return {sym.upper(): idx + 1 for idx, sym in enumerate(ranked)}
+
+
+def _norm_sym_for_rank(symbol: str) -> str:
+    s = (symbol or "").strip().upper()
+    if not s:
+        return ""
+    return s if s.endswith(".NS") else f"{s}.NS"
 
 
 def _load_volume_universe() -> tuple[list[str], str, str]:
@@ -332,9 +368,9 @@ def _load_volume_universe() -> tuple[list[str], str, str]:
                      "(STOCKYA_UNIVERSE_LIMIT=%d).", len(names), path.name, limit, limit)
             names = names[:limit]
         if len(names) < 100:
-            # Respect the file, but make a suspiciously short "top 350" loud.
+            # Respect the file, but make a suspiciously short "top 400" loud.
             log.warning(
-                "Volume universe from %s has only %d symbol(s) — expected ~350. "
+                "Volume universe from %s has only %d symbol(s) — expected ~400. "
                 "Using it as-is; check the file if that's unintended.",
                 path.name, len(names),
             )
@@ -364,6 +400,48 @@ if not VOLUME_UNIVERSE:
         "VOLUME_UNIVERSE is empty — both the owner file "
         f"({_volume_universe_file()}) and the in-code NIFTY_300 fallback are empty."
     )
+
+MARKET_CAP_RANK: dict[str, int] = _build_market_cap_rank_map()
+
+
+def market_cap_rank(symbol: str) -> int | None:
+    """1-indexed market-cap rank from config/universe_custom.txt (None if unranked)."""
+    key = _norm_sym_for_rank(symbol)
+    return MARKET_CAP_RANK.get(key) if key else None
+
+
+def cap_category(symbol: str) -> str:
+    """SEBI market-cap tier: LARGE (1–100), MID (101–250), SMALL (251+), OTHER."""
+    rank = market_cap_rank(symbol)
+    if rank is None:
+        return "OTHER"
+    if rank <= LARGE_CAP_MAX_RANK:
+        return "LARGE"
+    if rank <= MID_CAP_MAX_RANK:
+        return "MID"
+    return "SMALL"
+
+
+def cap_sort_key(symbol: str) -> tuple[int, int, str]:
+    """Deterministic ordering key: Category (LARGE -> MID -> SMALL -> OTHER),
+    then market-cap rank ascending, then symbol alphabetically."""
+    cat = cap_category(symbol)
+    rank = market_cap_rank(symbol)
+    return (
+        CAP_CATEGORY_ORDER.get(cat, 99),
+        rank if rank is not None else 999_999,
+        _norm_sym_for_rank(symbol),
+    )
+
+
+def cap_category_label(category: str) -> str:
+    labels = {
+        "LARGE": "Large Cap (1–100)",
+        "MID": "Mid Cap (101–250)",
+        "SMALL": "Small Cap (251–400)",
+        "OTHER": "Other",
+    }
+    return labels.get((category or "").upper(), category or "Other")
 
 
 # --------------------------------------------------------------------------- #

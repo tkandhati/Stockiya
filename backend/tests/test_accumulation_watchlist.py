@@ -1315,6 +1315,27 @@ class TestStatefulLifecycleAndIntegration(unittest.TestCase):
             )
             self.assertEqual(n_again, 0)
 
+    def test_active_buy_dv_distribution_downgrades_safe_entry_to_review(self) -> None:
+        """Coherence bug fix: if [DV] flags active distribution (`dv_ok=False`),
+        an Active BUY must report `selling_warning` and downgrade `safe_entry`
+        to `review` instead of showing a green SAFE ENTRY badge."""
+        clean_snap = {
+            "close": 648.70,
+            "mf_clean": True,
+            "delivery_weak": False,
+            "obv20": 8.5,
+            "cmf21": 0.24,
+            "avwap_90": 591.2,
+            "dv_ok": True,
+        }
+        self.assertEqual(WL.assess_active_buy_flow(clean_snap), "intact")
+        self.assertEqual(WL.classify_daily_entry_status(1.9, "intact"), "safe_entry")
+
+        dv_bad_snap = {**clean_snap, "dv_ok": False}
+        flow = WL.assess_active_buy_flow(dv_bad_snap)
+        self.assertEqual(flow, "selling_warning")
+        self.assertEqual(WL.classify_daily_entry_status(1.9, flow), "review")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ import type {
   WeeklyAccumulationSnapshot,
   WeeklyMetrics,
 } from '../types'
+import { CapBadge, CapGroupRow, groupByCapCategory } from './CapBadge'
 
 function fmtSigned(v: number | null | undefined, digits = 1, suffix = '%'): string {
   if (v == null || Number.isNaN(v)) return '—'
@@ -304,37 +305,53 @@ export function WeeklyAccumulationPanel({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {buys.map((row) => {
-                const symClean = row.symbol.replace(/\.NS$/i, '')
-                const k = `wb:${row.symbol}`
-                const isOpen = !!expanded[k]
-                const tier = row.alert?.tier ?? 'intact'
-                return (
-                  <Fragment key={k}>
-                    <tr
-                      onClick={() => toggle(k)}
-                      className="cursor-pointer transition hover:bg-slate-50"
-                    >
-                      <td className="px-4 py-3">
-                        <div className="flex items-center gap-1.5">
-                          {isOpen ? (
-                            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
-                          )}
-                          <span className="font-semibold text-slate-900">{symClean}</span>
-                          {row.metrics?.weekly_pp && (
-                            <span className="rounded bg-indigo-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-indigo-800">
-                              W-PP
-                            </span>
-                          )}
-                        </div>
-                        {row.sector && (
-                          <div className="ml-5 max-w-[200px] truncate text-xs text-slate-500">
-                            {row.sector}
-                          </div>
-                        )}
-                      </td>
+              {(() => {
+                const groups = groupByCapCategory(buys)
+                const showHeaders = groups.length > 1
+                return groups.map((grp) => (
+                  <Fragment key={`wbg:${grp.category}`}>
+                    {showHeaders && (
+                      <CapGroupRow
+                        category={grp.category}
+                        colSpan={7}
+                        count={grp.rows.length}
+                      />
+                    )}
+                    {grp.rows.map((row) => {
+                      const symClean = row.symbol.replace(/\.NS$/i, '')
+                      const k = `wb:${row.symbol}`
+                      const isOpen = !!expanded[k]
+                      const tier = row.alert?.tier ?? 'intact'
+                      return (
+                        <Fragment key={k}>
+                          <tr
+                            onClick={() => toggle(k)}
+                            className="cursor-pointer transition hover:bg-slate-50"
+                          >
+                            <td className="px-4 py-3">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {isOpen ? (
+                                  <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                                )}
+                                <span className="font-semibold text-slate-900">{symClean}</span>
+                                <CapBadge
+                                  category={row.cap_category}
+                                  rank={row.mcap_rank}
+                                />
+                                {row.metrics?.weekly_pp && (
+                                  <span className="rounded bg-indigo-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-indigo-800">
+                                    W-PP
+                                  </span>
+                                )}
+                              </div>
+                              {row.sector && (
+                                <div className="ml-5 max-w-[200px] truncate text-xs text-slate-500">
+                                  {row.sector}
+                                </div>
+                              )}
+                            </td>
 
                       <td className="px-3 py-3 text-center">
                         {tier === 'exit_alert' ? (
@@ -430,8 +447,11 @@ export function WeeklyAccumulationPanel({
                       </tr>
                     )}
                   </Fragment>
-                )
-              })}
+                      )
+                    })}
+                  </Fragment>
+                ))
+              })()}
             </tbody>
           </table>
         </div>
@@ -457,26 +477,42 @@ export function WeeklyAccumulationPanel({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {watch.map((row) => {
-                const symClean = row.symbol.replace(/\.NS$/i, '')
-                const k = `ww:${row.symbol}`
-                const isOpen = !!expanded[k]
-                return (
-                  <Fragment key={k}>
-                    <tr
-                      onClick={() => toggle(k)}
-                      className="cursor-pointer transition hover:bg-slate-50"
-                    >
-                      <td className="px-4 py-2.5">
-                        <div className="flex items-center gap-1.5">
-                          {isOpen ? (
-                            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
-                          )}
-                          <span className="font-semibold text-slate-900">{symClean}</span>
-                        </div>
-                      </td>
+              {(() => {
+                const groups = groupByCapCategory(watch)
+                const showHeaders = groups.length > 1
+                return groups.map((grp) => (
+                  <Fragment key={`wwg:${grp.category}`}>
+                    {showHeaders && (
+                      <CapGroupRow
+                        category={grp.category}
+                        colSpan={7}
+                        count={grp.rows.length}
+                      />
+                    )}
+                    {grp.rows.map((row) => {
+                      const symClean = row.symbol.replace(/\.NS$/i, '')
+                      const k = `ww:${row.symbol}`
+                      const isOpen = !!expanded[k]
+                      return (
+                        <Fragment key={k}>
+                          <tr
+                            onClick={() => toggle(k)}
+                            className="cursor-pointer transition hover:bg-slate-50"
+                          >
+                            <td className="px-4 py-2.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {isOpen ? (
+                                  <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                                )}
+                                <span className="font-semibold text-slate-900">{symClean}</span>
+                                <CapBadge
+                                  category={row.cap_category}
+                                  rank={row.mcap_rank}
+                                />
+                              </div>
+                            </td>
                       <td className="px-3 py-2.5 text-right font-mono text-xs text-slate-800">
                         {fmtINR(row.current_price)}
                       </td>
@@ -507,8 +543,11 @@ export function WeeklyAccumulationPanel({
                       </tr>
                     )}
                   </Fragment>
-                )
-              })}
+                      )
+                    })}
+                  </Fragment>
+                ))
+              })()}
             </tbody>
           </table>
         </div>

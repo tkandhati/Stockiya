@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import { addHolding, fmtINR, removeHolding } from '../api'
 import type { MyHoldingRow, PicksResponse } from '../types'
+import { CapBadge, CapGroupRow, groupByCapCategory } from './CapBadge'
 import { TechnicalMetricsDrawer } from './TechnicalMetricsDrawer'
 
 function fmtSigned(v: number | null | undefined, digits = 1, suffix = '%'): string {
@@ -182,52 +183,68 @@ export function MyHoldingsPanel({ holdings }: { holdings: MyHoldingRow[] }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {holdings.map((row) => {
-                const symClean = row.symbol.replace(/\.NS$/i, '')
-                const isOpen = !!expanded[row.symbol]
-                const badge = boardBadge(row.board_status)
-                const wkAlert = row.weekly_alert
-                const wm = row.weekly_metrics
-                const isRemoving = delMut.isPending && delMut.variables === row.symbol
+              {(() => {
+                const groups = groupByCapCategory(holdings)
+                const showHeaders = groups.length > 1
+                return groups.map((grp) => (
+                  <Fragment key={grp.category}>
+                    {showHeaders && (
+                      <CapGroupRow
+                        category={grp.category}
+                        colSpan={8}
+                        count={grp.rows.length}
+                      />
+                    )}
+                    {grp.rows.map((row) => {
+                      const symClean = row.symbol.replace(/\.NS$/i, '')
+                      const isOpen = !!expanded[row.symbol]
+                      const badge = boardBadge(row.board_status)
+                      const wkAlert = row.weekly_alert
+                      const wm = row.weekly_metrics
+                      const isRemoving = delMut.isPending && delMut.variables === row.symbol
 
-                return (
-                  <Fragment key={row.symbol}>
-                    <tr
-                      onClick={() => toggle(row.symbol)}
-                      className="cursor-pointer transition hover:bg-slate-50"
-                    >
-                      <td className="px-4 py-3">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {isOpen ? (
-                            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
-                          )}
-                          <span className="font-semibold text-slate-900">
-                            {symClean}
-                          </span>
-                          {!row.in_universe && (
-                            <span
-                              className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-slate-500"
-                              title="Outside Top-350 scan universe — tracked via config/my_holdings.txt"
-                            >
-                              EXT
-                            </span>
-                          )}
-                          {badge && (
-                            <span
-                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${badge.cls}`}
-                            >
-                              {badge.label}
-                            </span>
-                          )}
-                        </div>
-                        {(row.sector || (row.company && row.company !== row.symbol)) && (
-                          <div className="ml-5 max-w-[200px] truncate text-xs text-slate-500">
-                            {row.sector ? row.sector : row.company}
-                          </div>
-                        )}
-                      </td>
+                      return (
+                        <Fragment key={row.symbol}>
+                          <tr
+                            onClick={() => toggle(row.symbol)}
+                            className="cursor-pointer transition hover:bg-slate-50"
+                          >
+                            <td className="px-4 py-3">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {isOpen ? (
+                                  <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                                )}
+                                <span className="font-semibold text-slate-900">
+                                  {symClean}
+                                </span>
+                                <CapBadge
+                                  category={row.cap_category}
+                                  rank={row.mcap_rank}
+                                />
+                                {!row.in_universe && (
+                                  <span
+                                    className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-slate-500"
+                                    title="Outside Top-400 scan universe — tracked via config/my_holdings.txt"
+                                  >
+                                    EXT
+                                  </span>
+                                )}
+                                {badge && (
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${badge.cls}`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                )}
+                              </div>
+                              {(row.sector || (row.company && row.company !== row.symbol)) && (
+                                <div className="ml-5 max-w-[200px] truncate text-xs text-slate-500">
+                                  {row.sector ? row.sector : row.company}
+                                </div>
+                              )}
+                            </td>
 
                       <td className="px-3 py-3 text-center">
                         {row.data_status === 'pending_refresh' ? (
@@ -432,8 +449,11 @@ export function MyHoldingsPanel({ holdings }: { holdings: MyHoldingRow[] }) {
                       </tr>
                     )}
                   </Fragment>
-                )
-              })}
+                      )
+                    })}
+                  </Fragment>
+                ))
+              })()}
             </tbody>
           </table>
         </div>
